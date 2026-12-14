@@ -33,3 +33,9 @@ __pycache__/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Reviewer 1 local results and annotations
+/reviewer1_runs/
+/reports/
+/timings/
+/reviewed.csv
