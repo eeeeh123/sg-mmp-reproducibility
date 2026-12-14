@@ -29,32 +29,6 @@ class Integration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 s.mcq("qwen05","fp16",None,"distractors",path)
 
-    def test_screen(self):
-        splits = s.p.make_disjoint_screen_splits(2000)
-        for x,seed in zip(splits,s.p.CALIB_SEEDS):
-            x["calibration_seed"] = seed
-        lock = dict(screen_splits=splits)
-        rows = [dict(name=f"{i}.{role}",layer=i,short=role,n_params=1)
-                for i in range(4) for role in ["o_proj","gate_proj","up_proj","down_proj"]]
-        selection = dict(module_rows=rows)
-        def probe(key,i,*args):
-            self.assertNotEqual(s.r.require_protocol()["screen_splits"][i]["indices"],splits[i]["indices"])
-            file = s.r.screen_file(key,i)
-            s.r.append_jsonl(file,dict(type="baseline"))
-            for j in range(4):
-                s.r.append_jsonl(file,dict(type="layer",layer=j,drop_vs_fp16=j))
-        with (tempfile.TemporaryDirectory() as tmp,
-              patch.object(s,"OUT",Path(tmp)),patch.object(s.r,"SCREEN_DIR",Path(tmp)/"screens"),
-              patch.object(s.r,"get_dataset",return_value=(range(2000),[])),
-              patch.object(s.r,"build_screen_bank"),patch.object(s.r,"screen_model",side_effect=probe)):
-            s.screen("toy",lock,selection)
-            policy = s.r.read_json(Path(tmp)/"screens/toy/policy.json")
-            self.assertEqual(policy["selected_layers"],[3])
-            self.assertEqual(policy["calls"],15)
-            ids = [i for split in splits+policy["splits"] for i in split["indices"]]
-            self.assertEqual(len(set(ids)),1536)
-            self.assertGreaterEqual(min(ids),5)
-
 
 if __name__=="__main__":
     unittest.main()

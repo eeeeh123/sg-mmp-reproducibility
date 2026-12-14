@@ -1,56 +1,64 @@
 """Print missing jobs for one model and stage. Never launch them."""
 import argparse
-from checks import matches, read, prefix
-from pathlib import Path
+import shlex
+
+import checks
+from checks import MODES, NEW, QUANTIZED_MCQ, STRUCT, p, prefix, read, result_file
+
+STAGES = ("screen", "allocation", "structured", "mcq")
 
 
-def job(path, command):
-    if path.exists():
-        if path.suffix==".jsonl":
-            if prefix(path,{},2 if "mcq" in command else 4)==1319:
-                return
-        else:
-            return
-    print("python reviewer1/server.py "+command)
-
-
-if __name__=="__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("stage",choices=["screen","allocation","structured","mcq"])
-    parser.add_argument("model",choices=["qwen05","qwen15","smollm","gemma2"])
-    args = parser.parse_args()
-    key = args.model
-    root = Path("reviewer1_runs")
-    archive = Path("experiments/revision_full/outputs/results")
-    if not (archive/"samples"/f"{key}__fp16__gsm8k1319.jsonl").exists():
-        parser.error("Restore full v4 archive before planning")
+def pending(key, stage, seeds=p.CALIB_SEEDS):
+    """Yield argument lists, not executable shell text. Re-plan after screening."""
+    root = checks.OUT
+    archive = checks.BASE
+    if not (archive/result_file(key, "fp16", "free")).is_file():
+        raise FileNotFoundError("Restore the full v4 archive before planning")
     selection = read(archive.parent/"selections"/(key+".json"))
-    if args.stage=="screen":
-        job(root/"screens"/key/"policy.json",f"screen {key}")
-    for seed in (41,97,193):
-        if args.stage in ("allocation","structured"):
-            variants = (["fixed","uniform","alternate"] if args.stage=="allocation"
-                        else ["qkv_priority_matched","hessian_diag_matched"])
-            for v in variants:
-                path = Path("samples")/f"{key}__{v}__c{seed}__gsm8k1319.jsonl"
-                if (archive/path).exists():
+    policy = root/"screens"/key/"policy.json"
+    if stage == "screen":
+        if not policy.exists():
+            yield ["screen",key]
+        return
+    for seed in seeds:
+        if stage == "mcq":
+            variants = (("fp16",) if seed == 41 else ()) + QUANTIZED_MCQ
+            modes = MODES
+        else:
+            variants = NEW if stage == "allocation" else STRUCT
+            modes = ("free",)
+        for variant in variants:
+            if variant == "alternate" and not policy.exists():
+                print(f"# {key} alternate c{seed} deferred until screen completes. Re-plan allocation.")
+                continue
+            source = checks.matches(key, variant, seed, selection)
+            if source:
+                print(f"# reuse {key} {variant} c{seed} from {source}")
+                continue
+            calib = None if variant == "fp16" else seed
+            method = p.method_id(variant,calib)
+            for mode in modes:
+                path = result_file(key,method,mode)
+                frozen = (mode == "label" and calib in (None,41)) or (variant in STRUCT and seed == 41)
+                if (archive/path).exists() != frozen:
+                    raise ValueError(f"Unexpected or missing archived evidence: {path}")
+                if frozen:
                     continue
-                if v=="alternate" and not (root/"screens"/key/"policy.json").exists():
-                    print(f"# alternate c{seed} deferred until screen completes. Re-plan allocation.")
+                batch = p.DEFAULT_EVAL_BATCH_SIZE if mode == "free" else p.DEFAULT_FORMAT_BATCH_SIZE
+                if prefix(root/"results"/path,{},batch,p.GSM8K_TEST_SIZE) == p.GSM8K_TEST_SIZE:
                     continue
-                source = matches(key,v,seed,selection)
-                if source:
-                    print(f"# reuse {key} {v} c{seed} from {source}")
-                    continue
-                job(root/"results"/path,f"generate {key} --variant {v} --seed {seed}")
-        if args.stage=="mcq":
-            for v in (["fp16"] if seed==41 else [])+["gptq_w4","sg_mmp"]:
-                method = v if v=="fp16" else f"{v}__c{seed}"
-                options = "" if v=="fp16" else f" --seed {seed}"
-                for mode in ("label","text","rotate","distractors"):
-                    path = Path("format_control")/f"{key}__{method}__gsm8k_mcq1319.jsonl"
-                    if mode!="label":
-                        path = Path(mode)/path
-                    if (archive/path).exists():
-                        continue
-                    job(root/"results"/path,f"mcq {key} --variant {v} --mode {mode}{options}")
+                args = ["generate" if mode == "free" else "mcq",key,"--variant",variant]
+                if mode != "free":
+                    args += ["--mode",mode]
+                if calib is not None:
+                    args += ["--seed",str(calib)]
+                yield args
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage",choices=STAGES)
+    parser.add_argument("model",choices=p.MODEL_SPECS)
+    args = parser.parse_args()
+    for job in pending(args.model,args.stage):
+        print(shlex.join(["python","reviewer1/server.py",*job]))

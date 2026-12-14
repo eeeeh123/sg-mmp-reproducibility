@@ -1,6 +1,6 @@
 # Reviewer 1 返修补充包
 
-截至 2026-12-14 已完成只读归档检查、合成数据单元测试和模拟中断恢复测试。以下命令留给服务器，尚无新增实测值。保持两个原研究问题，主评分沿用 v4 flexible。所有新增比较均为返修补充分析。
+截至 2026-12-15 已完成只读归档检查、合成数据测试及清理中断恢复测试。以下命令留给服务器，尚无新增实测值。保持两个原研究问题，主评分沿用 v4 flexible。所有新增比较均为返修补充分析。
 
 ## 证据盘点与执行状态
 
@@ -29,7 +29,7 @@
 | structured | 16 份完整生成 | 仅种子 97 和 193 |
 | mcq | 100 份评分 | 16 份补齐标签评分，84 份为三种新评分或扰动条件。无自由生成 |
 
-每份为完整的 1,319 题。10 个测试使用合成数据，模型调用由模拟对象代替。正式 GPU 运行、显存容量与原始模型文件哈希仍需在服务器验证。
+每份为完整的 1,319 题。清理测试仅使用临时文件和模拟模型输出。正式 GPU 运行、显存容量与原始模型文件哈希仍需在服务器验证。
 
 ## 服务器准备
 
@@ -46,7 +46,54 @@ echo "a438682290002fc971d1fc3a788e23e27472f9b3e4b107fb09681a8e30bc84e9  $A" | sh
 
 GPU 阶段还需四个模型的原始 revision、tokenizer、dataset_snapshot_manifest.json 所指 Arrow 文件及原 WikiText 缓存路径。权重和精度库不在本补充包中。按 v4 预检核对模型文件哈希。使用原批量 4、MCQ 批量 2、贪心生成上限 256、WikiText 128×2048 和校准种子 41、97、193。原状态库可用 REVISION_FULL_STATE_DIR 指向，需配套原 state_metadata。若有效状态缺失，server.py 会用相同种子重建到 reviewer1_runs/states，不修改原状态。预留足够空间，按模型串行执行，同一目录不要并发写。原 v4 可能在 outputs 下创建运行锁和空目录。
 
-## 先做无需推理的检查
+## 在服务器启动
+
+在已有 v4 归档和模型的 Linux 服务器上，先更新返修分支并确认输入完整。以下示例沿用项目的服务器路径。全新副本请先按上节解包。不要执行 v4 的 prepare --force 或原全量计划。
+
+```bash
+cd /data/experiment/LQ/sg-mmp-reproducibility
+git fetch origin && git switch reviewer1-supplement && git pull --ff-only origin reviewer1-supplement
+source server_env.sh
+python -B -m unittest discover -s reviewer1 -v
+python reviewer1/launch.py
+```
+
+最后一行只预览。当前还没有 policy.json 时，预览将 alternate 标为延后。正式启动器会先执行 preflight 的本地输入核验，包括权重、Arrow 哈希和原始归档。通过后按模型逐一执行 screen，再按校准种子 41、97、193 依次完成选层、结构对照和 MCQ。每个种子结束时强制复核结果与清理记录，失败即停。四模型单 GPU 后台启动命令如下。
+
+```bash
+mkdir -p logs
+CUDA_VISIBLE_DEVICES=0 nohup python -u reviewer1/launch.py --execute >> logs/reviewer1.log 2>&1 < /dev/null &
+echo $!
+tail -f logs/reviewer1.log
+```
+
+也可先用 `python -u reviewer1/launch.py --models qwen05 --execute` 跑一个模型。命令正常结束会打印 `Reviewer 1 inference verified.`。若中断，确认旧进程已退出，再执行同一启动命令。已完成的筛选和逐题结果会先验证，自动跳过已完成的任务。不要把预览输出直接交给 Shell，也不要同时运行同一模型的两个任务。启动器只负责本轮增量推理，报告、人工核验和可选的 GGUF 补时分别执行。
+
+## 中间状态清理
+
+默认自动清理仅针对 `reviewer1_runs/states/<模型>/<种子>/` 中本轮可重建的 .pt。保留同名 JSON 元数据、所有逐题结果、筛选记录、策略和清理凭据。借用的 v4 状态、REVISION_FULL_STATE_DIR 指向的目录及原模型均不清理。不要将以上目录映射到返修状态目录。路径重定向、硬链接或同一模型并发写入会触发保护。
+
+| 状态 | 释放前的必要证据 |
+|---|---|
+| 各 split 的筛选权重 | 新子集与种子、模型及数据身份一致，恰好一个基线和每层一条有效探针。中断后可仅凭完整探针重建排序 |
+| fixed、uniform、alternate 及新增结构对照 | 策略模块、参数加权位宽、逐题题号、原文、答案和重解析的正确性通过检查，共 1,319 题 |
+| gptq_w4、sg_mmp | 同模型、同种子的 label、text、rotate、distractors 四个条件全部通过检查，种子 41 的 label 复用 v4 |
+| precision_bank | 同模型、同种子的所有依赖结果重新验证，已清理的本地状态有匹配的校验凭据，复用结果可追溯 |
+
+本地状态在首次使用前登记 SHA-256。删除前核对文件大小、摘要、元数据和依赖结果，先持久化待清理凭据，再删除确切的 .pt 文件，最终记录释放字节和时间。凭据位于 `reviewer1_runs/lifecycle_receipts/<模型>/<种子>/`。中断后可重进清理完成待提交记录。若输出或凭据校验失败，保留相关状态并检查异常，切勿手工删除整个 states 目录。筛选耗时不计入校验及清理 I/O。
+
+```bash
+# 预览单模型、单种子。省略 --seed 会检查该模型全部种子
+python reviewer1/server.py cleanup qwen05 --seed 97 --dry-run
+# 只回收已满足条件的中间权重
+python reviewer1/server.py cleanup qwen05 --seed 97
+# 整个模型结束后，检查所有结果及清理凭据，缺项返回非零
+python reviewer1/server.py cleanup qwen05 --require-complete --dry-run
+```
+
+单任务调试可给 screen、generate、mcq 添加 `--keep-states`，该次命令不会清理。后续再次使用默认启动器时仍会回收符合条件的状态。核验、计算哈希和回收需要一定磁盘 I/O，需保留一个精度库和当前配置、元数据及结果的空间。
+
+## 离线检查和汇总
 
 ```bash
 python reviewer1/preflight.py
