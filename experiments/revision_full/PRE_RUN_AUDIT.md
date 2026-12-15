@@ -36,7 +36,7 @@
 ## 两张 RTX 3090 的冻结执行设置
 
 - 两卡运行两个相互独立的单卡进程；不使用数据并行，也不把一个 batch 跨卡拆分。
-- 31 GiB 内存模式下设置 `REVISION_FULL_MAX_CONCURRENT_RAM_BUILDERS=1` 和 `REVISION_FULL_MIN_AVAILABLE_RAM_GIB=24`：两进程可并行评估，但 `build-screen-bank` / `build-bank` 由跨进程文件锁串行。获得锁后若系统尚未回收至 24 GiB，进程默认每 30 秒复查并继续等待，不再因瞬时低内存终止整个 shard；该调度不改变样本、量化方法、种子、batch、指标或实验矩阵。
+- 31 GiB 内存模式下保持 `REVISION_FULL_MAX_CONCURRENT_RAM_BUILDERS=1` 和 `REVISION_FULL_MIN_AVAILABLE_RAM_GIB=24`。两进程可并行评估，只有 `build-screen-bank` 和 `build-bank` 串行建库。先查可用内存，再尝试非阻塞加锁，持锁复查未达标就立即解锁。默认每 30 秒复查，内存和锁合计排队上限为 3600 秒。旧配置的超时值 0 也使用这一有限上限。超时只退出等待的任务，保留已有证据。该调度不改变样本、量化方法、种子、batch、指标或实验矩阵。
 - 初始值为每卡生成 batch `4`、四选一 item batch `2`、`max_new_tokens=256`。双卡不意味着每进程 batch 翻倍。
 - 四模型 train-only smoke 全部通过后才写协议锁。如果任一 OOM，统一降到 `2/1`，删除尚未产生的 v4 协议锁并重新 `prepare --force`；正式样本产生后禁止改 batch。
 - 建议分片：GPU0 `gemma2 qwen15`，GPU1 `smollm qwen05`。Gemma 没有 60 组随机分配全集评估，因此与 Qwen-1.5B 配对；SmolLM 与含额外因果诊断的 Qwen-0.5B 配对，比只按模型大小分片更接近实际总推理负载。

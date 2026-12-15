@@ -8,15 +8,19 @@ from the historical GSM8K test subsets.
 from __future__ import annotations
 
 import argparse
+import errno
 import gc
 import json
+import math
 import os
 import random
 import statistics
 import sys
 import time
-from contextlib import contextmanager
+import traceback
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 
 sys.path.insert(0, ".")
@@ -84,6 +88,8 @@ from experiments.revision_full.lifecycle import (
     extra_task_complete,
     gsm8k_complete,
     gsm8k_sample_path,
+    receipt_path as lifecycle_receipt_path,
+    sha256,
     state_consumers_complete,
     cleanup_screen_state_artifact,
 )
@@ -252,11 +258,15 @@ def status(stage: str, **extra) -> None:
 def system_available_ram_gib() -> float | None:
     """Return Linux MemAvailable without treating swap as usable experiment RAM."""
     meminfo = Path("/proc/meminfo")
-    if not meminfo.exists():
+    try:
+        lines = meminfo.read_text(encoding="utf-8").splitlines()
+    except OSError:
         return None
-    for line in meminfo.read_text(encoding="utf-8").splitlines():
+    for line in lines:
         if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) / 1024**2
+            fields = line.split()
+            if len(fields) == 3 and fields[1].isdigit() and fields[2] == "kB":
+                return int(fields[1]) / 1024**2
     return None
 
 
@@ -264,87 +274,184 @@ def supports_posix_file_lock() -> bool:
     return os.name == "posix"
 
 
-@contextmanager
-def ram_builder_slot(stage: str, model_key: str, calib_seed: int):
-    """Serialize activation-heavy state builders across the two GPU workers."""
-    if MAX_CONCURRENT_RAM_BUILDERS != 1:
-        yield
-        return
-    if not supports_posix_file_lock():
-        raise RuntimeError(
-            "The single RAM-builder mode requires a POSIX server with fcntl locking"
-        )
+def _process_ram() -> dict:
+    """Best-effort Linux diagnostics. RSS includes shareable mappings."""
+    result = {}
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            key = {"VmRSS": "rss_gib", "VmHWM": "peak_rss_gib"}.get(line.partition(":")[0])
+            if key:
+                result[key] = round(int(line.split()[1]) / 1024**2, 3)
+    except (OSError, ValueError, IndexError):
+        pass
+    return result
 
+
+def _lock_owner(stream) -> int | None:
+    """Use the live kernel lock, never a possibly stale PID in the lock file."""
+    if stream is None or not sys.platform.startswith("linux"):
+        return None
+    try:
+        stat = os.fstat(stream.fileno())
+        identity = (os.major(stat.st_dev), os.minor(stat.st_dev), stat.st_ino)
+        with open("/proc/locks", encoding="ascii") as locks:
+            for line in locks:
+                fields = line.split()
+                if fields[1:4] != ["FLOCK", "ADVISORY", "WRITE"]:
+                    continue
+                major, minor, inode = fields[5].split(":")
+                if (int(major, 16), int(minor, 16), int(inode)) == identity:
+                    return int(fields[4])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _release_host_memory() -> None:
+    """Return unused process allocations only. Never evict the OS page cache."""
+    gc.collect()
+    arrow = sys.modules.get("pyarrow")
+    if arrow is not None:
+        try:
+            arrow.default_memory_pool().release_unused()
+        except (AttributeError, OSError, RuntimeError):
+            pass  # Optional: some Arrow allocators cannot release idle pages.
+    if sys.platform.startswith("linux"):
+        import ctypes
+
+        try:
+            libc = ctypes.CDLL(None)
+            if hasattr(libc, "gnu_get_libc_version"):
+                trim = libc.malloc_trim
+                trim.argtypes = [ctypes.c_size_t]
+                trim.restype = ctypes.c_int
+                trim(0)
+        except (AttributeError, OSError):
+            pass  # No glibc allocator available.
+
+
+def release_after_stage(function):
+    """Collect after the stage frame (including loop variables and mmap views) exits."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except BaseException as exc:
+            # Retain the traceback and exception, without pinning failed model frames.
+            traceback.clear_frames(exc.__traceback__)
+            raise
+        finally:
+            _release_host_memory()
+            cuda = getattr(sys.modules.get("torch"), "cuda", None)
+            if cuda is not None and cuda.is_initialized():
+                failed = sys.exc_info()[0] is not None
+                try:
+                    if not failed:
+                        cuda.synchronize()
+                    cuda.empty_cache()
+                except RuntimeError as cleanup_error:
+                    if not failed:
+                        raise
+                    print(f"CUDA cleanup after stage failure: {cleanup_error}", file=sys.stderr, flush=True)
+
+    return wrapped
+
+
+@contextmanager
+def _try_builder_lock(stream):
+    if stream is None:  # Explicit high-RAM concurrent mode still checks MemAvailable.
+        yield True
+        return
     import fcntl
 
-    lock_path = OUT / "ram_builder.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as stream:
-        status(
-            "ram_builder_wait",
-            model=model_key,
-            calib_seed=calib_seed,
-            builder_stage=stage,
-        )
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+    try:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            raise
+        yield False
+    else:
         try:
-            wait_started = time.monotonic()
-            available = system_available_ram_gib()
-            while (
-                available is not None
-                and available < MIN_AVAILABLE_RAM_GIB
-            ):
-                waited_seconds = time.monotonic() - wait_started
-                if (
-                    RAM_BUILDER_WAIT_TIMEOUT_SECONDS > 0
-                    and waited_seconds >= RAM_BUILDER_WAIT_TIMEOUT_SECONDS
-                ):
-                    raise RuntimeError(
-                        f"Only {available:.1f} GiB system RAM is available before "
-                        f"{stage} after waiting {waited_seconds:.0f} seconds; at least "
-                        f"{MIN_AVAILABLE_RAM_GIB:.1f} GiB is required. Stop competing "
-                        "RAM-heavy jobs and resume; swap is not counted."
-                    )
-                status(
-                    "ram_builder_memory_wait",
-                    model=model_key,
-                    calib_seed=calib_seed,
-                    builder_stage=stage,
-                    available_ram_gib=round(available, 1),
-                    required_ram_gib=MIN_AVAILABLE_RAM_GIB,
-                    waited_seconds=round(waited_seconds, 1),
-                    timeout_seconds=(
-                        None
-                        if RAM_BUILDER_WAIT_TIMEOUT_SECONDS == 0
-                        else RAM_BUILDER_WAIT_TIMEOUT_SECONDS
-                    ),
-                )
-                sleep_seconds = RAM_BUILDER_WAIT_POLL_SECONDS
-                if RAM_BUILDER_WAIT_TIMEOUT_SECONDS > 0:
-                    sleep_seconds = min(
-                        sleep_seconds,
-                        RAM_BUILDER_WAIT_TIMEOUT_SECONDS - waited_seconds,
-                    )
-                time.sleep(sleep_seconds)
-                available = system_available_ram_gib()
-            status(
-                "ram_builder_acquired",
-                model=model_key,
-                calib_seed=calib_seed,
-                builder_stage=stage,
-                available_ram_gib=(
-                    None if available is None else round(available, 1)
-                ),
-            )
-            yield
+            yield True
         finally:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+@contextmanager
+def ram_builder_slot(stage: str, model_key: str, calib_seed: int):
+    """One queue deadline. Neither a memory wait nor a lock retry owns the lock."""
+    serialized = MAX_CONCURRENT_RAM_BUILDERS == 1
+    if serialized and not supports_posix_file_lock():
+        raise RuntimeError("The single RAM-builder mode requires POSIX fcntl locking")
+
+    lock_path = OUT / "ram_builder.lock"
+    if serialized:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    timeout = RAM_BUILDER_WAIT_TIMEOUT_SECONDS
+    started = time.monotonic()
+    deadline = started + timeout
+    context = dict(model=model_key, calib_seed=calib_seed, builder_stage=stage,
+                   pid=os.getpid(), lock_path=str(lock_path) if serialized else None,
+                   required_ram_gib=MIN_AVAILABLE_RAM_GIB, timeout_seconds=timeout)
+    status("ram_builder_wait", **context)
+    _release_host_memory()
+
+    def enough(value):
+        return value is not None and math.isfinite(value) and value >= MIN_AVAILABLE_RAM_GIB
+
+    reason = "memory"
+    with (lock_path.open("a+b") if serialized else nullcontext()) as stream:
+        while True:
+            available = system_available_ram_gib()
+            now = time.monotonic()
+            if now < deadline and enough(available):
+                with _try_builder_lock(stream) as acquired:
+                    if acquired:
+                        # Another worker may have allocated RAM since our first read.
+                        available = system_available_ram_gib()
+                        now = time.monotonic()
+                        if enough(available) and now < deadline:
+                            status("ram_builder_acquired", **context, **_process_ram(),
+                                   waited_seconds=round(now - started, 2),
+                                   available_ram_gib=round(available, 3))
+                            yield
+                            break
+                reason = "memory_recheck" if acquired else "lock"
+            elif now < deadline:
+                reason = "memory"
+
+            # The lock context has exited even if the second RAM check failed.
+            if available is None or not math.isfinite(available):
+                reason = "mem_available_unknown"
+                available = None
+            now = time.monotonic()
+            details = dict(context, **_process_ram(), reason=reason,
+                           available_ram_gib=round(available, 3) if available is not None else None,
+                           waited_seconds=round(now - started, 2), lock_owner_pid=_lock_owner(stream))
+            if now >= deadline:
+                status("ram_builder_timeout", **details)
+                raise RuntimeError(
+                    f"{stage} {model_key}/c{calib_seed} timed out after waiting "
+                    f"{now - started:.1f} seconds ({reason}, MemAvailable={available} GiB, "
+                    f"required={MIN_AVAILABLE_RAM_GIB} GiB, lock owner={details['lock_owner_pid']}). "
+                    "Check free -h, lslocks and both worker logs, then resume without --force."
+                )
+            event = "ram_builder_lock_wait" if reason == "lock" else "ram_builder_memory_wait"
+            status(event, **details, retry_seconds=min(RAM_BUILDER_WAIT_POLL_SECONDS, deadline - now))
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(RAM_BUILDER_WAIT_POLL_SECONDS, remaining))
+
+    status("ram_builder_released", **context, **_process_ram(),
+           available_ram_gib=system_available_ram_gib())
+
+
+def _train_rows():
+    return frozen_arrow_rows("openai/gsm8k/main/train", "gsm8k-train.arrow")
+
+
 def get_dataset():
-    train = frozen_arrow_rows(
-        "openai/gsm8k/main/train", "gsm8k-train.arrow"
-    )
+    train = _train_rows()
     test = frozen_arrow_rows(
         "openai/gsm8k/main/test", "gsm8k-test.arrow"
     )
@@ -583,13 +690,39 @@ def screen_state_variant(split_id: int) -> str:
     return f"screen_gptq_w4_split{split_id}"
 
 
+@release_after_stage
+def _write_bank_tensors(model_key: str, calib_seed: int, path: Path, *, screen: bool):
+    """Only small metadata escapes this frame, even in a multi-split process."""
+    configure_determinism(calib_seed)
+    model, tokenizer = load_model_tokenizer(model_key)
+    calibration = frozen_wikitext_calibration(tokenizer, calib_seed)
+    del tokenizer
+    if screen:
+        from ptq.quant.gptq import quantize_model_gptq
+
+        state = quantize_model_gptq(model, calibration, bits=4, group_size=GROUP_SIZE)
+        layers = sorted({int(row["layer"]) for row in module_rows(model)})
+    else:
+        from ptq.quant.mixed_precision import quantize_model_precision_bank
+
+        state = quantize_model_precision_bank(
+            model,
+            calibration,
+            bits_w4=4,
+            group_size=GROUP_SIZE,
+            uniform_bits=(5, 6),
+            max_calib_tokens=CALIB_HESSIAN_TOKENS,
+        )
+        layers = None
+    del model, calibration
+    save_torch_atomic(state, path)
+    return len(state), layers
+
+
 def build_screen_bank(
     model_key: str, split_id: int, calib_seed: int, force: bool
 ) -> Path:
     """Build the calibration-specific GPTQ-W4 state used by one screen run."""
-    from ptq.eval import cleanup_gpu
-    from ptq.quant.gptq import quantize_model_gptq
-
     lock = require_protocol()
     split = lock["screen_splits"][split_id]
     if int(split["calibration_seed"]) != calib_seed:
@@ -600,11 +733,14 @@ def build_screen_bank(
     variant = screen_state_variant(split_id)
     path = state_path(model_key, calib_seed, variant)
     metadata_path = state_metadata_path(model_key, calib_seed, variant)
-    if path.exists() and not force:
-        require_current_state_metadata(
-            metadata_path, path, model_key, calib_seed, variant
-        )
-        return path
+    if not force:
+        _, _, complete = _screen_progress(model_key, split_id, split)
+        if complete:
+            status("screen_bank_not_needed", model=model_key, split_id=split_id, calib_seed=calib_seed)
+            return path
+        if path.exists():
+            require_current_state_metadata(metadata_path, path, model_key, calib_seed, variant)
+            return path
 
     with ram_builder_slot("build-screen-bank", model_key, calib_seed):
         if path.exists() and not force:
@@ -612,18 +748,8 @@ def build_screen_bank(
                 metadata_path, path, model_key, calib_seed, variant
             )
             return path
-        configure_determinism(calib_seed)
-        model, tokenizer = load_model_tokenizer(model_key)
-        calibration = frozen_wikitext_calibration(tokenizer, calib_seed)
-        state = quantize_model_gptq(
-            model, calibration, bits=4, group_size=GROUP_SIZE
-        )
-        save_torch_atomic(state, path)
-        screened_layers = sorted(
-            {
-                int(row["layer"])
-                for row in module_rows(model)
-            }
+        entries, screened_layers = _write_bank_tensors(
+            model_key, calib_seed, path, screen=True
         )
         write_json(
             metadata_path,
@@ -639,32 +765,107 @@ def build_screen_bank(
                 "calibration_samples": CALIB_SAMPLES,
                 "calibration_length": CALIB_LENGTH,
                 "screened_layers": screened_layers,
-                "state_entries": len(state),
+                "state_entries": entries,
                 "bytes": path.stat().st_size,
                 "model_snapshot": model_provenance(model_key),
                 "dataset_snapshot": dataset_provenance(),
             },
         )
-        del state, calibration, model, tokenizer
-        cleanup_gpu()
-        status(
-            "screen_bank_saved",
-            model=model_key,
-            split_id=split_id,
-            calib_seed=calib_seed,
-            path=str(path),
-        )
+    status(
+        "screen_bank_saved",
+        model=model_key,
+        split_id=split_id,
+        calib_seed=calib_seed,
+        path=str(path),
+    )
     return path
 
 
 def _screen_records(path: Path) -> dict:
     records = {}
-    for row in read_jsonl(path):
-        key = (row["type"], row.get("layer"))
-        if key in records:
-            raise RuntimeError(f"Duplicate screen row {key} in {path}")
-        records[key] = row
+    if not path.exists():
+        return records
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.endswith("\n"):
+                raise RuntimeError(f"Incomplete screen line, preserve and inspect {path}")
+            row = json.loads(line)
+            key = (row["type"], row.get("layer"))
+            if key in records:
+                raise RuntimeError(f"Duplicate screen row {key} in {path}")
+            records[key] = row
     return records
+
+
+def _screen_progress(model_key: str, split_id: int, split: dict, *, force=False):
+    """Validate the saved prefix before loading or rebuilding any tensors."""
+    seed = int(split["calibration_seed"])
+    variant = screen_state_variant(split_id)
+    path = screen_file(model_key, split_id)
+    identity = dict(
+        protocol_version=PROTOCOL_VERSION, model_key=model_key, split_id=split_id,
+        split_seed=int(split["seed"]), split_indices_sha256=split["indices_sha256"],
+        calibration_seed=seed, dataset_manifest_sha256=dataset_provenance()["manifest_sha256"],
+        model_revision=model_provenance(model_key)["resolved_revision"],
+        eval_batch_size_per_gpu=DEFAULT_EVAL_BATCH_SIZE, max_new_tokens=MAX_NEW_TOKENS,
+        quantizer="GPTQ-W4", group_size=GROUP_SIZE,
+    )
+    if force:
+        return identity, {}, False
+    # Reviewer 1 has separate split seeds, storage and receipt validation.
+    original = SCREEN_DIR == OUT / "screens"
+    receipt = lifecycle_receipt_path(model_key, seed, variant) if original else None
+    cleaned = receipt is not None and receipt.exists()
+    records = _screen_records(path)
+    selection = OUT / "selections" / f"{model_key}.json"
+    selected = original and selection.is_file()
+    if selected:
+        digest = read_json(selection)["screen_file_sha256"][str(split_id)]
+        if digest != json_sha256(list(records.values())):
+            raise RuntimeError(f"Screen evidence differs from the locked selection: {path}")
+    if not records and not cleaned and not selected:
+        return identity, records, False
+    meta_path = state_metadata_path(model_key, seed, variant)
+    meta = read_json(meta_path)
+    tensor = state_path(model_key, seed, variant)
+    if tensor.exists() and (cleaned or tensor.stat().st_size != meta.get("bytes")):
+        raise RuntimeError(f"State conflicts with metadata or cleanup receipt: {tensor}")
+    layers = meta.get("screened_layers", [])
+    expected = dict(protocol_version=PROTOCOL_VERSION, model_key=model_key, variant=variant,
+                    split_id=split_id, calibration_seed=seed, quantizer="GPTQ-W4",
+                    group_size=GROUP_SIZE, calibration_samples=CALIB_SAMPLES,
+                    calibration_length=CALIB_LENGTH, model_snapshot=model_provenance(model_key),
+                    dataset_snapshot=dataset_provenance())
+    if original:
+        expected["screen_seed"] = split["seed"]
+    if (not layers or layers != sorted(set(layers))
+            or any(meta.get(k) != v for k, v in expected.items())):
+        raise RuntimeError(f"Stale screen metadata: {meta_path}")
+    keys = [("baseline", None)] + [("layer", layer) for layer in layers]
+    if list(records) != keys[:len(records)]:
+        raise RuntimeError(f"Invalid screen prefix: {path}")
+    for key, row in records.items():
+        if (any(row.get(k) != v for k, v in identity.items())
+                or row.get("n") != SCREEN_N or type(row.get("correct")) is not int
+                or not 0 <= row["correct"] <= SCREEN_N
+                or row.get("accuracy") != 100 * row["correct"] / SCREEN_N
+                or not math.isfinite(row["elapsed_s"]) or row["elapsed_s"] < 0
+                or (key[0] == "layer" and row.get("drop_vs_fp16") !=
+                    records[("baseline", None)]["accuracy"] - row["accuracy"])):
+            raise RuntimeError(f"Incompatible screen row {key}: {path}")
+    complete = len(records) == len(keys)
+    if selected and not complete:
+        raise RuntimeError(f"Incomplete screen for locked selection: {path}")
+    if cleaned:
+        saved = read_json(receipt)
+        if (not complete or saved.get("action") != "reconstructible_screen_state_deleted"
+                or saved.get("variant") != variant or saved.get("model_key") != model_key
+                or saved.get("calibration_seed") != seed or saved.get("split_id") != split_id
+                or saved.get("protocol_version") != PROTOCOL_VERSION
+                or saved["metadata"]["sha256"] != sha256(meta_path)
+                or [x["sha256"] for x in saved["evidence"]] != [sha256(path)]):
+            raise RuntimeError(f"Screen evidence differs from cleanup receipt: {receipt}")
+    return identity, records, complete
 
 
 def _eval_loaded_model(
@@ -674,6 +875,7 @@ def _eval_loaded_model(
     examples: list[dict],
     batch_size: int,
     max_new_tokens: int,
+    train: list[dict],
 ) -> dict:
     from experiments.fix_gsm8k_500.direct_eval import (
         build_fewshot,
@@ -684,7 +886,6 @@ def _eval_loaded_model(
     )
     import experiments.fix_gsm8k_500.direct_eval as direct
 
-    train, _ = get_dataset()
     direct.MODEL_SPECS[model_key] = {
         "prompt_style": MODEL_SPECS[model_key]["prompt_style"],
     }
@@ -727,17 +928,17 @@ def screen_model(
     max_new_tokens: int,
     force: bool,
 ) -> None:
-    import torch
-    from ptq.eval import cleanup_gpu
-    from ptq.quant.gptq import dequantize_gptq
-
     require_locked_batch(batch_size)
     if max_new_tokens != MAX_NEW_TOKENS:
         raise RuntimeError(
             f"screen max_new_tokens={max_new_tokens} differs from locked {MAX_NEW_TOKENS}"
         )
-    lock = require_protocol()
-    split = lock["screen_splits"][split_id]
+    split = require_protocol()["screen_splits"][split_id]
+    identity, records, complete = _screen_progress(model_key, split_id, split, force=force)
+    path = screen_file(model_key, split_id)
+    if complete:
+        status("screen_already_complete", model=model_key, split_id=split_id, path=str(path))
+        return
     calib_seed = int(split["calibration_seed"])
     variant = screen_state_variant(split_id)
     quantized_path = state_path(model_key, calib_seed, variant)
@@ -752,53 +953,59 @@ def screen_model(
         calib_seed,
         variant,
     )
+    _run_screen_probes(quantized_path, path, split, identity, records, force)
+    status("screen_complete", model=model_key, split_id=split_id, path=str(path), **_process_ram())
+
+
+@contextmanager
+def _screen_layer_weights(specs, quantized_state):
+    """Keep saved CPU weights, mmap entries and temporary tensors local to one layer."""
+    from ptq.quant.gptq import dequantize_gptq
+
+    saved = [(module, module.weight.detach().cpu().clone()) for _, module in specs]
+    try:
+        for name, module in specs:
+            if name not in quantized_state:
+                raise RuntimeError(f"Screen GPTQ state lacks module {name}")
+            entry = quantized_state[name]
+            w_q = entry["w_q"].to(module.weight.device)
+            scale = entry["scale"].to(module.weight.device)
+            zero = entry["zero"].to(module.weight.device)
+            dequantized = dequantize_gptq(w_q, scale, zero, GROUP_SIZE)
+            module.weight.data.copy_(dequantized.to(module.weight.dtype))
+            del w_q, scale, zero, dequantized
+        yield
+    finally:
+        for module, weight in saved:
+            module.weight.data.copy_(weight.to(module.weight.device, dtype=module.weight.dtype))
+
+
+@release_after_stage
+def _run_screen_probes(quantized_path, path, split, screen_identity, records, force):
+    import torch
+
+    model_key = screen_identity["model_key"]
+    split_id = screen_identity["split_id"]
+    batch_size = screen_identity["eval_batch_size_per_gpu"]
+    max_new_tokens = screen_identity["max_new_tokens"]
     quantized_state = torch.load(
         quantized_path, map_location="cpu", weights_only=False, mmap=True
     )
-    path = screen_file(model_key, split_id)
     if force and path.exists():
         path.unlink()
-    records = _screen_records(path)
-    screen_identity = {
-        "protocol_version": PROTOCOL_VERSION,
-        "model_key": model_key,
-        "split_id": split_id,
-        "split_seed": int(split["seed"]),
-        "split_indices_sha256": split["indices_sha256"],
-        "calibration_seed": calib_seed,
-        "dataset_manifest_sha256": dataset_provenance()["manifest_sha256"],
-        "model_revision": model_provenance(model_key)["resolved_revision"],
-        "eval_batch_size_per_gpu": batch_size,
-        "max_new_tokens": max_new_tokens,
-        "quantizer": "GPTQ-W4",
-        "group_size": GROUP_SIZE,
-    }
-    if any(
-        any(row.get(key) != value for key, value in screen_identity.items())
-        for row in records.values()
-    ):
-        raise RuntimeError(
-            f"Existing screen rows have stale model/data/batch provenance: {path}. "
-            "Inspect them or rerun this split with --force."
-        )
-    train, _ = get_dataset()
+    train = _train_rows()
     examples = [train[index] for index in split["indices"]]
+    demos = train[:5]
+    del train
     configure_determinism(split["seed"])
     model, tokenizer = load_model_tokenizer(model_key)
     layers = transformer_layers(model)
 
     if ("baseline", None) not in records:
         baseline = _eval_loaded_model(
-            model_key, model, tokenizer, examples, batch_size, max_new_tokens
+            model_key, model, tokenizer, examples, batch_size, max_new_tokens, demos
         )
-        append_jsonl(
-            path,
-            {
-                "type": "baseline",
-                **screen_identity,
-                **baseline,
-            },
-        )
+        append_jsonl(path, {"type": "baseline", **screen_identity, **baseline})
     else:
         baseline = records[("baseline", None)]
 
@@ -813,41 +1020,22 @@ def screen_model(
             ordinal=ordinal,
             total=len(layers),
         )
-        saved = [(module, module.weight.detach().cpu().clone()) for _, module in specs]
-        try:
-            for name, module in specs:
-                if name not in quantized_state:
-                    raise RuntimeError(f"Screen GPTQ state lacks module {name}")
-                entry = quantized_state[name]
-                w_q = entry["w_q"].to(module.weight.device)
-                scale = entry["scale"].to(module.weight.device)
-                zero = entry["zero"].to(module.weight.device)
-                dequantized = dequantize_gptq(w_q, scale, zero, GROUP_SIZE)
-                module.weight.data.copy_(dequantized.to(module.weight.dtype))
-                del w_q, scale, zero, dequantized
+        with _screen_layer_weights(specs, quantized_state):
             result = _eval_loaded_model(
-                model_key, model, tokenizer, examples, batch_size, max_new_tokens
+                model_key, model, tokenizer, examples, batch_size, max_new_tokens, demos
             )
-            append_jsonl(
-                path,
-                {
-                    "type": "layer",
-                    **screen_identity,
-                    "layer": layer,
-                    "drop_vs_fp16": float(baseline["accuracy"]) - result["accuracy"],
-                    **result,
-                },
-            )
-        finally:
-            for module, weight in saved:
-                module.weight.data.copy_(weight.to(module.weight.device, dtype=module.weight.dtype))
-            del saved
-            gc.collect()
-            torch.cuda.empty_cache()
-
-    del model, tokenizer, quantized_state
-    cleanup_gpu()
-    status("screen_complete", model=model_key, split_id=split_id, path=str(path))
+        append_jsonl(
+            path,
+            {
+                "type": "layer",
+                **screen_identity,
+                "layer": layer,
+                "drop_vs_fp16": float(baseline["accuracy"]) - result["accuracy"],
+                **result,
+            },
+        )
+        gc.collect()
+        torch.cuda.empty_cache()
 
 
 def select_model(model_key: str) -> dict:
@@ -967,7 +1155,11 @@ def select_model(model_key: str) -> dict:
     ranking.sort(key=lambda row: (row["mean_rank"], -row["mean_drop"], row["layer"]))
 
     model, tokenizer = load_model_tokenizer(model_key, device="cpu")
-    modules = module_rows(model)
+    try:
+        modules = module_rows(model)
+    finally:
+        del model, tokenizer
+        _release_host_memory()
     selection = select_layers_under_budget(ranking, modules, TARGET_AVG_BITS)
     selected = set(selection["selected_layers"])
     random_layer_plan = make_random_layer_allocation_plan(
@@ -1093,7 +1285,6 @@ def select_model(model_key: str) -> dict:
     }
     path = OUT / "selections" / f"{model_key}.json"
     write_json(path, payload)
-    del model, tokenizer
     status(
         "selection_locked",
         model=model_key,
@@ -1156,9 +1347,6 @@ def build_bank(
     force: bool,
     require_output: bool = False,
 ) -> Path:
-    from ptq.eval import cleanup_gpu
-    from ptq.quant.mixed_precision import quantize_model_precision_bank
-
     require_protocol()
     path = state_path(model_key, calib_seed, "precision_bank")
     metadata_path = state_metadata_path(model_key, calib_seed, "precision_bank")
@@ -1181,18 +1369,7 @@ def build_bank(
                 metadata_path, path, model_key, calib_seed, "precision_bank"
             )
             return path
-        configure_determinism(calib_seed)
-        model, tokenizer = load_model_tokenizer(model_key)
-        calibration = frozen_wikitext_calibration(tokenizer, calib_seed)
-        bank = quantize_model_precision_bank(
-            model,
-            calibration,
-            bits_w4=4,
-            group_size=GROUP_SIZE,
-            uniform_bits=(5, 6),
-            max_calib_tokens=CALIB_HESSIAN_TOKENS,
-        )
-        save_torch_atomic(bank, path)
+        entries, _ = _write_bank_tensors(model_key, calib_seed, path, screen=False)
         write_json(
             metadata_path,
             {
@@ -1208,21 +1385,19 @@ def build_bank(
                 "hessian_sample_balancing": "all calibration samples contribute",
                 "group_size": GROUP_SIZE,
                 "precision_entries": [4, 5, 6, 8],
-                "modules": len(bank),
+                "modules": entries,
                 "selection_score": "calibration-weighted diagonal-Hessian reconstruction NMSE",
                 "bytes": path.stat().st_size,
                 "model_snapshot": model_provenance(model_key),
                 "dataset_snapshot": dataset_provenance(),
             },
         )
-        del bank, calibration, model, tokenizer
-        cleanup_gpu()
-        status(
-            "precision_bank_saved",
-            model=model_key,
-            calib_seed=calib_seed,
-            path=str(path),
-        )
+    status(
+        "precision_bank_saved",
+        model=model_key,
+        calib_seed=calib_seed,
+        path=str(path),
+    )
     return path
 
 
@@ -1861,7 +2036,7 @@ def smoke_eval(
         raise ValueError("smoke-test batch sizes and max_new_tokens must be positive")
     dataset_provenance()
     model_provenance(model_key)
-    train, _ = get_dataset()
+    train = _train_rows()
     generation_examples = [train[index] for index in range(5, 5 + batch_size)]
     configure_determinism(20260901)
     torch.cuda.reset_peak_memory_stats()
@@ -1873,6 +2048,7 @@ def smoke_eval(
         generation_examples,
         batch_size,
         max_new_tokens,
+        train,
     )
 
     train_answers = [gold_answer(row["answer"]) for row in train[5:]]

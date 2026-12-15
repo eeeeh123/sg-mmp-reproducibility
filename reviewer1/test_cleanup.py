@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import checks
 from checks import p
+import preflight
 import server
 import state_cleanup as sc
 from evidence import Evidence
@@ -158,6 +159,57 @@ class StateTests(unittest.TestCase):
         ids = [i for split in self.ev.lock["screen_splits"]+policy["splits"] for i in split["indices"]]
         self.assertEqual(len(set(ids)),1536)
         self.assertGreaterEqual(min(ids),5)
+
+    def test_read_only_resume_after_first_split_and_during_second(self):
+        self.ev.screens.mkdir(parents=True)
+        (self.ev.screens/"splits.json").write_text(json.dumps(self.ev.splits))
+        self.probes(0)
+        self.write_state(sc.SCREEN+"0", 41)
+        self.cleanup.screen(0)
+        state, _ = self.write_state(sc.SCREEN+"1", 97)
+        path, rows = self.probes(1)
+        self.write_lines(path, rows[:3])
+        for name in checks.STRUCT:
+            self.result(name, 41, frozen=True)
+        for name in checks.QUANTIZED_MCQ + ("fp16",):
+            self.result(name, None if name == "fp16" else 41, mode="label", frozen=True)
+        self.result("fixed")
+        mcq, results = self.result("gptq_w4", mode="text")
+        self.write_lines(mcq, results[:2])
+        def contents():
+            return {x: x.read_bytes() for x in self.root.rglob("*") if x.is_file()}
+        before = contents()
+        with (patch.object(checks, "matches", return_value=None),
+              patch.object(server.r, "load_model_tokenizer", side_effect=AssertionError("inference"))):
+            progress, totals = preflight.check_resume(self.ev)
+            self.assertEqual(progress, [9, 3, 0])
+            self.assertEqual(totals, dict(complete=1, partial=1, pending=33, deferred=3,
+                                          reused=5, states=1, receipts=1))
+            self.assertEqual(contents(), before)
+            state.write_bytes(b"X" * state.stat().st_size)
+            with self.assertRaisesRegex(ValueError, "Digest mismatch"):
+                preflight.check_resume(self.ev)
+            state.write_bytes(before[state])
+            self.write_lines(self.ev.screens/"split_0.jsonl", [])
+            with self.assertRaisesRegex(ValueError, "Missing evidence"):
+                preflight.check_resume(self.ev)
+
+    def test_wait_timeout_does_not_change_the_completed_split_or_receipt(self):
+        self.ev.screens.mkdir(parents=True)
+        (self.ev.screens/"splits.json").write_text(json.dumps(self.ev.splits))
+        path, _ = self.probes(0)
+        self.write_state(sc.SCREEN+"0", 41)
+        self.cleanup.screen(0)
+        receipt = sc.receipt_path(self.key, 41, sc.SCREEN+"0")
+        before = path.read_bytes(), receipt.read_bytes()
+        with (patch.object(server.r, "build_screen_bank", side_effect=RuntimeError("timeout")) as build,
+              patch.object(server.r, "screen_model") as probe):
+            with self.assertRaisesRegex(RuntimeError, "timeout"):
+                server.screen(self.ev, self.cleanup)
+            build.assert_called_once_with(self.key, 1, 97, False)
+            probe.assert_not_called()
+        self.assertEqual(before, (path.read_bytes(), receipt.read_bytes()))
+        self.assertFalse((self.ev.screens/"split_1.jsonl").exists())
 
     def test_screen_rejects_incomplete_duplicate_stale_or_inconsistent_probe(self):
         self.finished_screen()

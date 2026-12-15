@@ -174,6 +174,14 @@ class QuantizationPipelineTests(unittest.TestCase):
         self.assertEqual(tuple(activations["model.l1"].shape), (8, 4))
         self.assertEqual(tuple(activations["model.l2"].shape), (8, 5))
 
+    def test_capture_detaches_previous_hooks_if_registration_fails(self):
+        model = _TinyModel()
+        with patch.object(model.model.l2, "register_forward_hook", side_effect=RuntimeError("hook")):
+            with self.assertRaisesRegex(RuntimeError, "hook"):
+                collect_linear_inputs(model, torch.arange(32).reshape(4, 8), max_tokens=8)
+        self.assertFalse(model.model.l1._forward_hooks)
+        self.assertFalse(model.model.l2._forward_hooks)
+
     def test_multi_bit_bank_reuses_one_hessian_result_shape(self):
         torch.manual_seed(3)
         layer = nn.Linear(4, 3, bias=False)

@@ -59,9 +59,13 @@ MIN_AVAILABLE_RAM_GIB = float(
 RAM_BUILDER_WAIT_POLL_SECONDS = float(
     os.environ.get("REVISION_FULL_RAM_BUILDER_WAIT_POLL_SECONDS", "30")
 )
+# Older server_env.sh files explicitly export 0. Keep those installations
+# usable without letting a legacy setting disable the queue deadline.
+DEFAULT_RAM_BUILDER_WAIT_TIMEOUT_SECONDS = 3600
 RAM_BUILDER_WAIT_TIMEOUT_SECONDS = float(
-    os.environ.get("REVISION_FULL_RAM_BUILDER_WAIT_TIMEOUT_SECONDS", "0")
-)
+    os.environ.get("REVISION_FULL_RAM_BUILDER_WAIT_TIMEOUT_SECONDS",
+                   str(DEFAULT_RAM_BUILDER_WAIT_TIMEOUT_SECONDS))
+) or DEFAULT_RAM_BUILDER_WAIT_TIMEOUT_SECONDS
 MAX_NEW_TOKENS = 256
 EXTERNAL_BASELINE_GENERATION_PROTOCOL = "original-max-new-tokens-256-v1"
 BASE_GENERATION_KWARGS = {
@@ -80,16 +84,12 @@ if DEFAULT_EVAL_BATCH_SIZE <= 0 or DEFAULT_FORMAT_BATCH_SIZE <= 0:
     raise ValueError("Evaluation batch sizes must be positive")
 if MAX_CONCURRENT_RAM_BUILDERS <= 0:
     raise ValueError("REVISION_FULL_MAX_CONCURRENT_RAM_BUILDERS must be positive")
-if MIN_AVAILABLE_RAM_GIB < 0:
-    raise ValueError("REVISION_FULL_MIN_AVAILABLE_RAM_GIB cannot be negative")
-if RAM_BUILDER_WAIT_POLL_SECONDS <= 0:
-    raise ValueError("REVISION_FULL_RAM_BUILDER_WAIT_POLL_SECONDS must be positive")
-if RAM_BUILDER_WAIT_TIMEOUT_SECONDS < 0:
-    raise ValueError("REVISION_FULL_RAM_BUILDER_WAIT_TIMEOUT_SECONDS cannot be negative")
-if MAX_CONCURRENT_RAM_BUILDERS == 1 and MIN_AVAILABLE_RAM_GIB < 24:
-    raise ValueError(
-        "single RAM-builder mode requires REVISION_FULL_MIN_AVAILABLE_RAM_GIB >= 24"
-    )
+if not math.isfinite(MIN_AVAILABLE_RAM_GIB) or MIN_AVAILABLE_RAM_GIB < 24:
+    raise ValueError("REVISION_FULL_MIN_AVAILABLE_RAM_GIB must be finite and >= 24")
+if not math.isfinite(RAM_BUILDER_WAIT_POLL_SECONDS) or RAM_BUILDER_WAIT_POLL_SECONDS <= 0:
+    raise ValueError("REVISION_FULL_RAM_BUILDER_WAIT_POLL_SECONDS must be finite and positive")
+if not math.isfinite(RAM_BUILDER_WAIT_TIMEOUT_SECONDS) or RAM_BUILDER_WAIT_TIMEOUT_SECONDS <= 0:
+    raise ValueError("REVISION_FULL_RAM_BUILDER_WAIT_TIMEOUT_SECONDS must be finite and positive")
 
 BROAD_TASKS = (
     "arc_challenge",

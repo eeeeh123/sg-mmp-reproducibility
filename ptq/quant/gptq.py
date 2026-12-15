@@ -75,9 +75,12 @@ def collect_linear_inputs(
 
         return hook
 
-    hooks = [module.register_forward_hook(make_hook(name)) for name, module in linear_layers]
+    hooks = []
     base_quota, remainder = divmod(max_tokens, n_samples)
     try:
+        # A failed registration must also detach earlier activation collectors.
+        for name, module in linear_layers:
+            hooks.append(module.register_forward_hook(make_hook(name)))
         for index in range(n_samples):
             current_quota["tokens"] = base_quota + int(index < remainder)
             batch = calib_data[index : index + 1].to(device)

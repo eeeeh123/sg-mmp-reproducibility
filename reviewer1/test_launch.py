@@ -1,7 +1,9 @@
 """The launcher never starts a real process in these tests."""
 import contextlib
 import io
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +24,27 @@ class LaunchTests(unittest.TestCase):
         launch.run(["qwen05"], False)
         self.run_child.assert_not_called()
         self.preflight.assert_not_called()
+
+    def test_preserve_previous_states_and_pending_receipts_by_seed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(launch, "OUT", Path(tmp)):
+            old = launch.OUT / "states/gemma2/97/screen_gptq_w4_split1.pt"
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b"existing")
+            pending = launch.OUT / "lifecycle_receipts/gemma2/193/fixed.json"
+            pending.parent.mkdir(parents=True)
+            pending.write_text('{"action": "verified_pending_unlink"}')
+            def plan(key, stage, seeds):
+                return [["generate", key, "--seed", str(seeds[0]), "--variant", "fixed"]] if stage == "allocation" else []
+            self.pending.side_effect = plan
+            launch.run(["gemma2"], True, preserve_existing=True)
+            steps = [x.args[0][3:] for x in self.run_child.call_args_list]
+            self.assertEqual(steps[0], ["screen", "gemma2", "--keep-states"])
+            for cmd in steps[1:]:
+                kept = cmd[cmd.index("--seed")+1] in {"97", "193"}
+                flag = "--dry-run" if cmd[0] == "cleanup" else "--keep-states"
+                self.assertEqual(flag in cmd, kept)
+            self.assertEqual(old.read_bytes(), b"existing")
+            self.assertEqual(pending.read_text(), '{"action": "verified_pending_unlink"}')
 
     def test_plan_after_screen_and_verify_before_next_seed(self):
         events = []

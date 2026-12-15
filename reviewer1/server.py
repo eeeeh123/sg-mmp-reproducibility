@@ -93,6 +93,7 @@ def screen(ev, cleanup):
         ev.verify_policy()
 
 
+@r.release_after_stage
 def prepare(model, seed, variant, selection):
     if variant == "fp16":
         return
@@ -139,6 +140,7 @@ def text_scores(model, tokenizer, prompt, choices):
     return scores
 
 
+@r.release_after_stage
 def mcq(key, variant, seed, mode, path):
     manifest = f.prepare_manifest()
     direct, method = r.configure_direct_eval(key, variant, seed)
@@ -202,7 +204,7 @@ def run(args):
     lock, selection = verify_protocol(key)
     ev = Evidence(key, lock, selection, f.prepare_manifest())
     cleanup = None if args.keep_states else Cleanup(ev, dry_run=args.dry_run)
-    r.status = lambda stage, **kw: print(stage, kw, flush=True)
+    r.status = lambda stage, **kw: print(stage, {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), **kw}, flush=True)
     r.state_path = lambda m, s, v: state_files(m, s, v)[0]
     r.state_metadata_path = lambda m, s, v: state_files(m, s, v)[1]
     r.SCREEN_DIR = OUT / "screens"

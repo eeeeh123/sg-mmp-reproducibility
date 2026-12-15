@@ -81,7 +81,86 @@ def verify(local=False):
             print(v,"seed 41 reuse:",matches(key,v,41,sel) or "none")
 
 
+def check_resume(ev):
+    """Read-only check of durable probes, result prefixes, local states and receipts."""
+    from checks import MODES, NEW, QUANTIZED_MCQ, STRUCT, result_file
+    from evidence import require
+    from state_cleanup import (BANK, SCREEN, Cleanup, check_metadata, local_files,
+                               receipt_path)
+
+    audit = Cleanup(ev, dry_run=True)
+    manifest = ev.screens / "splits.json"
+    if manifest.exists():
+        require(read(manifest) == ev.splits, f"Screen split manifest changed: {manifest}")
+    policy = ev.screens / "policy.json"
+    if policy.exists():
+        ev.verify_policy()
+    counts = [len(ev.split_rows(i)) for i in range(len(ev.splits))]
+    expected = len(ev.layers) + 1
+    print(f"[resume] {ev.key} screen probes {counts}, {expected} per split", flush=True)
+    total = dict(complete=0, partial=0, pending=0, deferred=0, reused=0, states=0, receipts=0)
+    for i, seed in enumerate(p.CALIB_SEEDS):
+        for name in NEW + STRUCT + QUANTIZED_MCQ + (("fp16",) if i == 0 else ()):
+            calib = None if name == "fp16" else seed
+            if name == "alternate" and not policy.exists():
+                result = result_file(ev.key, p.method_id(name, seed), "free")
+                require(not (ev.root / "results" / result).exists(), f"Missing policy for {result}")
+                total["deferred"] += 1
+                continue
+            for mode in MODES if name in QUANTIZED_MCQ + ("fp16",) else ("free",):
+                path, frozen, n = ev.result(name, calib, mode)
+                if frozen:
+                    total["reused"] += 1
+                elif n == p.GSM8K_TEST_SIZE:
+                    total["complete"] += 1
+                elif n:
+                    total["partial"] += 1
+                    print(f"[resume] {path} validated through {n}/{p.GSM8K_TEST_SIZE}", flush=True)
+                else:
+                    total["pending"] += 1
+
+        variants = (SCREEN + str(i), BANK) + NEW + QUANTIZED_MCQ + (STRUCT if i else ())
+        for name in variants:
+            state, metadata = local_files(ev.key, seed, name)
+            receipt = receipt_path(ev.key, seed, name)
+            if receipt.exists():
+                if name.startswith(SCREEN):
+                    valid = audit.screen(i)
+                elif name == BANK:
+                    valid = audit.bank(seed, require_complete=True)
+                else:
+                    valid = audit.variant(seed, name)
+                require(valid, f"Missing evidence for receipt: {receipt}")
+                total["receipts"] += 1
+            elif state.exists():
+                meta = read(metadata)
+                check_metadata(ev, seed, name, meta)
+                require(meta["bytes"] == state.stat().st_size, f"State size mismatch: {state}")
+                if "reviewer1_sha256" in meta:
+                    verify_file(state, {"bytes": meta["bytes"], "sha256": meta["reviewer1_sha256"]})
+                else:
+                    raise ValueError(f"Unverified state (missing build digest), preserved: {state}")
+            else:
+                require(not metadata.exists(), f"Missing state and receipt: {metadata}")
+            total["states"] += int(state.exists())
+    print(f"[resume] {ev.key} {total}", flush=True)
+    return counts, total
+
+
+def check_all_resumes():
+    from server import Evidence, f, verify_protocol
+    for key in p.MODEL_SPECS:
+        lock, selection = verify_protocol(key)
+        check_resume(Evidence(key, lock, selection, f.prepare_manifest()))
+    print("[resume] All available checkpoints verified. No inference or cleanup performed.", flush=True)
+
+
 if __name__=="__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("--local-inputs",action="store_true",help="also verify server weights and Arrow SHA256")
-    verify(cli.parse_args().local_inputs)
+    cli.add_argument("--check-resume", action="store_true",
+                     help="Verify existing Reviewer 1 outputs and show progress without modifying them")
+    args = cli.parse_args()
+    verify(args.local_inputs)
+    if args.check_resume:
+        check_all_resumes()

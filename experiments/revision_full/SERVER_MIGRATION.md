@@ -73,16 +73,16 @@ source server_env.sh
 
 ## 3. Select the only allowed batch settings before formal output
 
-Start conservatively at generation batch 4 per process and MCQ item batch 2 per process:
+For a new run, start with generation batch 4 and MCQ item batch 2 per process. For the Reviewer 1 supplement use the [resume instructions](../../reviewer1/README.md#双卡断点续跑) and keep the existing protocol lock.
 
 ```bash
+source server_env.sh
 export REVISION_FULL_EVAL_BATCH_SIZE=4
 export REVISION_FULL_FORMAT_BATCH_SIZE=2
 export REVISION_FULL_MAX_CONCURRENT_RAM_BUILDERS=1
 export REVISION_FULL_MIN_AVAILABLE_RAM_GIB=24
 export REVISION_FULL_RAM_BUILDER_WAIT_POLL_SECONDS=30
-export REVISION_FULL_RAM_BUILDER_WAIT_TIMEOUT_SECONDS=0
-source server_env.sh
+export REVISION_FULL_RAM_BUILDER_WAIT_TIMEOUT_SECONDS=3600
 ```
 
 Smoke all architectures using GSM8K train only. The commands may be run in two terminals, one sequence per GPU:
@@ -117,7 +117,9 @@ CUDA_VISIBLE_DEVICES=0 python experiments/revision_full/run.py build-screen-bank
 CUDA_VISIBLE_DEVICES=1 python experiments/revision_full/run.py build-screen-bank --model smollm --split-id 0 --calib-seed 41
 ```
 
-The RAM-builder lock intentionally lets only one of these commands build at a time; the other prints `ram_builder_wait` and continues after the first releases the lock. If Linux has not yet reclaimed enough memory, it prints `ram_builder_memory_wait` and rechecks every 30 seconds instead of terminating the shard. The default `REVISION_FULL_RAM_BUILDER_WAIT_TIMEOUT_SECONDS=0` waits without an automatic timeout; set a positive value only if the site requires a bounded queue wait. This validates real calibration, quantization, CUDA, RAM, the lock, and state writes before hundreds of evaluations. The later shards validate and reuse these exact formal states, so the pilot is not discarded work.
+The serialized builder checks Linux `MemAvailable`, tries a nonblocking exclusive lock and checks RAM again. A failed recheck releases the lock before the retry. The 24 GiB floor excludes swap and GPU memory. One monotonic deadline covers the entire queue, including lock contention. The default is 3600 seconds with a 30-second poll. A legacy timeout of zero selects 3600 seconds. Once construction starts, the queue deadline no longer applies.
+
+Look for `ram_builder_memory_wait` (including `memory_recheck` or unavailable readings), `ram_builder_lock_wait`, `ram_builder_acquired`, `ram_builder_released` and `ram_builder_timeout`. Wait events give the PID, model, seed, stage, elapsed time, required and available RAM and, where visible, Linux RSS, peak process RSS and lock owner PID. Process RSS is not a measurement of whole-host peak memory. Never remove the lock file to unblock workers. On timeout check both logs, `free -h` and `lslocks --notruncate`. Resume only the interrupted commands without `--force`. Completed screens, including those with reclaimed tensors, are checked against their metadata, existing selection and available receipts before skipping.
 
 On the 31-GiB host, also build the largest estimated full precision bank **before** launching either long shard:
 

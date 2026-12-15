@@ -69,6 +69,48 @@ tail -f logs/reviewer1.log
 
 也可先用 `python -u reviewer1/launch.py --models qwen05 --execute` 跑一个模型。命令正常结束会打印 `Reviewer 1 inference verified.`。若中断，确认旧进程已退出，再执行同一启动命令。已完成的筛选和逐题结果会先验证，自动跳过已完成的任务。不要把预览输出直接交给 Shell，也不要同时运行同一模型的两个任务。启动器只负责本轮增量推理，报告、人工核验和可选的 GGUF 补时分别执行。
 
+## 双卡断点续跑
+
+先在现有服务器仓库检查旧进程。更新代码不会改变已启动进程的调度逻辑。正在评测、建库或写盘的任务应先完成。旧版若一直等锁或等内存，请先核对 PID、两份日志和锁持有者。确认旧进程已退出后再更新和续跑。不要删除 `ram_builder.lock`、重建协议锁、清空输出目录或执行原全量计划。
+
+```bash
+cd /data/experiment/LQ/sg-mmp-reproducibility
+pgrep -af 'reviewer1/(launch|server)\.py|experiments/revision_full/run\.py'
+lslocks --notruncate -o PID,COMMAND,TYPE,MODE,PATH | grep -F ram_builder.lock
+free -h
+df -h .
+tail -n 6 logs/reviewer1_gpu{0,1}.log
+```
+
+下列命令只更新代码、运行 CPU 测试和检查断点。保留服务器自己的 `server_env.sh` 和所有数据目录。检查输出中的 `screen probes` 依次对应种子 41、97、193，包含每个分片的一次基线评测和逐层探针。`complete` 是已完成的本轮文件数，`partial` 是可从完整批次继续的文件数，`reused` 是可复用的归档结果数。`pending` 和 `deferred` 分别是尚未生成和需要等新筛选策略确定的文件数。任何校验失败都应先保留现场并核查。
+
+```bash
+git fetch origin && git switch reviewer1-supplement && git pull --ff-only origin reviewer1-supplement
+source ./server_env.sh
+export REVISION_FULL_MAX_CONCURRENT_RAM_BUILDERS=1 REVISION_FULL_MIN_AVAILABLE_RAM_GIB=24
+export REVISION_FULL_RAM_BUILDER_WAIT_POLL_SECONDS=30 REVISION_FULL_RAM_BUILDER_WAIT_TIMEOUT_SECONDS=3600
+CUDA_VISIBLE_DEVICES="" python -B -m unittest experiments.revision_full.test_ram_builder experiments.revision_full.test_stage_memory -v &&
+CUDA_VISIBLE_DEVICES="" python -B reviewer1/preflight.py --local-inputs --check-resume
+```
+
+全部通过后，在同一终端按原分工启动。仅停了一组时只恢复该组。`--preserve-existing` 会保留启动前已有本轮 .pt 或待完成清理凭据的整个种子，连同该种子续跑生成的新状态，清理阶段仅做校验。其他种子仍按下节的规则回收本轮新建的可重建中间状态。预留相应磁盘空间。使用追加日志保留历史输出。
+
+```bash
+mkdir -p logs
+CUDA_VISIBLE_DEVICES=0 nohup python -u reviewer1/launch.py --models gemma2 qwen15 --preserve-existing --execute >> logs/reviewer1_gpu0.log 2>&1 < /dev/null &
+CUDA_VISIBLE_DEVICES=1 nohup python -u reviewer1/launch.py --models smollm qwen05 --preserve-existing --execute >> logs/reviewer1_gpu1.log 2>&1 < /dev/null &
+tail -n 8 -F logs/reviewer1_gpu{0,1}.log
+```
+
+建库前先读取 Linux 的 `MemAvailable`。达到 24 GiB 才尝试非阻塞加锁，拿锁后再查一次，不足即解锁。系统内存和锁等待合计最多 3600 秒，可以用正数配置。旧环境变量中的超时值 0 映射为 3600 秒。实际建库耗时不受排队超时限制。不要凭单进程 RSS 降低门槛。
+
+| 日志 | 判断和操作 |
+|---|---|
+| `ram_builder_memory_wait` | 尚未持锁或复查失败已释放锁。核对 `available_ram_gib`、`required_ram_gib` 和 `reason`。若为 `mem_available_unknown`，检查 /proc/meminfo |
+| `ram_builder_lock_wait` | 同一时刻有其他任务在建库。结合 `lock_owner_pid`、`lslocks` 和另一路日志判断进度 |
+| `ram_builder_acquired`、`ram_builder_released` | 已通过内存检查并开始建库、正常完成后解锁。构建中可看 `calibration capture`、`GPTQ layer`、`BANK layer` |
+| `ram_builder_timeout` | 等待任务非零退出。先查其他进程和内存占用，资源恢复后重新检查断点，只启动中断的一组 |
+
 ## 中间状态清理
 
 默认自动清理仅针对 `reviewer1_runs/states/<模型>/<种子>/` 中本轮可重建的 .pt。保留同名 JSON 元数据、所有逐题结果、筛选记录、策略和清理凭据。借用的 v4 状态、REVISION_FULL_STATE_DIR 指向的目录及原模型均不清理。不要将以上目录映射到返修状态目录。路径重定向、硬链接或同一模型并发写入会触发保护。
