@@ -30,6 +30,10 @@ def is_released_file(path: Path, root: Path, output: Path) -> bool:
         ".venv",
         ".pytest_cache",
         ".release-audit",
+        "reviewer1_runs",
+        "reviewer1_phase2",
+        "reports",
+        "timings",
     }:
         return False
     if any(
@@ -37,13 +41,14 @@ def is_released_file(path: Path, root: Path, output: Path) -> bool:
         for part in parts
     ):
         return False
-    if path.name in {"server_all.sh", "server_all.log"}:
+    if parts[0].startswith("reviewer1_export_") or path.name in {"server_all.sh", "server_all.log", "server_env.sh", "reviewed.csv"}:
         return False
     return path.suffix.lower() not in {
         ".pt",
         ".pth",
         ".pyc",
         ".safetensors",
+        ".gguf",
         ".tmp",
         ".zip",
         ".tar",

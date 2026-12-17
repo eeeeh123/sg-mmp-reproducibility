@@ -39,3 +39,6 @@ Thumbs.db
 /reports/
 /timings/
 /reviewed.csv
+/reviewer1_phase2/
+/reviewer1_export_*/
+*.gguf
