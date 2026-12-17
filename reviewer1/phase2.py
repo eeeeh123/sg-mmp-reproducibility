@@ -14,7 +14,9 @@ from checks import LABELS, p, read
 from evidence import alternate_splits, require
 from state_cleanup import _write_atomic, model_lock
 
-ROOT = p.ROOT / "reviewer1_phase2"
+LEGACY = p.ROOT / "reviewer1_phase2"
+ROOT = LEGACY / "v2"
+OLD_HASH = "c2f66bb31c483ecaa6aa3e3c8c9543cbc976c2615ee5ea57ef7b663987823fb8"
 DEV_N = 128
 DEV_SEED = 2026121701
 CONTENT_SEED = 2026121702
@@ -24,7 +26,7 @@ MODES = ("label", "text", "choice")
 GATE = dict(macro_gain_pp=3, improved_models=3, max_extra_position_gap_pp=0)
 INSTRUCTION = ("Solve the problem step by step. After working it out, "
                "choose exactly one of A, B, C, D.")
-FINAL = "\nFinal choice: "
+FINAL = "\nFinal choice:"
 STOP = ("Final choice:", "Question:", "####", "<end_of_turn>", "<|im_end|>")
 
 
@@ -37,11 +39,11 @@ def protocol(lock, manifest):
     files += [p.ROOT / "experiments" / rel for rel in (
         "revision_full/format_control.py", "revision_full/run.py",
         "revision_full/protocol.py", "fix_gsm8k_500/direct_eval.py")]
-    return dict(version=1, code={f.name: digest(f) for f in files},
+    return dict(version=2, code={f.name: digest(f) for f in files},
                 lock=p.json_sha256(lock), original_mcq=p.json_sha256(manifest),
                 dev_n=DEV_N, dev_seed=DEV_SEED, content_seed=CONTENT_SEED,
                 batch=BATCH, max_work_tokens=LIMIT, instruction=INSTRUCTION,
-                final=FINAL, stop=list(STOP), decoding="greedy, then mask to single A/B/C/D tokens",
+                final=FINAL, stop=list(STOP), decoding="greedy, then mask to contextual space+A/B/C/D tokens",
                 content="three unseen numeric train answers at near ranks 1,5,10 after exclusion; seeded shuffle",
                 gate=GATE)
 
@@ -86,6 +88,31 @@ def replace_wrong(item, pool):
     return dict(item, choices=wrong, original_choices=item["choices"])
 
 
+def verify_items(rows, source, f, demos=False):
+    require(len(rows) == len(source), "Unexpected row count")
+    for i, (x, original) in enumerate(zip(rows, source)):
+        j = x["correct_index"]
+        require((demos or x["doc_id"] == i) and x["question"] == original["question"]
+                and 0 <= j < 4 and x["correct_label"] == LABELS[j]
+                and len(x["choices"]) == len(set(map(number, x["choices"]))) == 4
+                and x["choices"][j] == f.normalize_answer(original["answer"]),
+                f"Invalid MCQ mapping at {i}")
+
+
+def check_split(manifest, train, test, lock, f):
+    require(len(test) == p.GSM8K_TEST_SIZE, "Wrong test size")
+    verify_items(manifest["items"], test, f)
+    verify_items(manifest["demos"], train[:5], f, demos=True)
+    norm = lambda s: " ".join(s.split()).casefold()
+    questions = {norm(x["question"]) for x in test}
+    require(len(questions) == len(test), "Repeated test question")
+    ids = dev_ids(lock, train, test)
+    selected = {norm(train[i]["question"]) for i in ids}
+    demos = {norm(x["question"]) for x in train[:5]}
+    require(len(selected) == DEV_N and not (selected & (questions | demos) or questions & demos),
+            "Development, demo or test overlap")
+
+
 def design(stage, lock, manifest, train, f):
     require(len(train) == lock["train_size"], "Changed train split")
     demos = manifest["demos"]
@@ -113,6 +140,7 @@ def design(stage, lock, manifest, train, f):
             choices.insert(slot, choices.pop(item["correct_index"]))
             require(len(set(map(number, choices))) == 4, "Duplicate dev values")
             items.append(dict(item, doc_id=i, train_index=idx, correct_index=slot, correct_label=LABELS[slot]))
+        verify_items(items, [train[i] for i in ids], f)
     elif stage == "content":
         pool = {}
         for row in train[5:]:
@@ -126,56 +154,84 @@ def design(stage, lock, manifest, train, f):
                 demo_work=[x["answer"].split("####")[0].strip() for x in train[:5]])
 
 
-def prompts(f, tok, key, spec, batch, mode):
+def prompts(f, tok, key, spec, batch, mode, legacy=False):
+    # Target answer metadata never reaches the prompt builder.
+    batch = [dict(question=x["question"], choices=list(x["choices"])) for x in batch]
     demos = spec["demos"]
     if mode == "text":
         demos = [dict(d, correct_label=d["choices"][d["correct_index"]]) for d in demos]
     if mode == "choice":
         def ask(x):
             return dict(x, question=x["question"] + "\n" + INSTRUCTION)
-        demos = [dict(ask(d), correct_label=work + FINAL + d["correct_label"])
+        demos = [dict(ask(d), correct_label=work + FINAL + " " + d["correct_label"])
                  for d, work in zip(demos, spec["demo_work"])]
         batch = [ask(x) for x in batch]
     if p.MODEL_SPECS[key]["prompt_style"] == "chat":
-        return [f.chat_prompt(tok, demos, x) for x in batch]
+        rendered = [f.chat_prompt(tok, demos, x) for x in batch]
+        if legacy or (mode == "label" and spec.get("stage") == "content"):
+            return rendered  # content must match the frozen v4 baseline
+        return [single_bos(tok, q) for q in rendered]
     return [f.raw_prompt(demos, x) for x in batch]
 
 
-def constrained(model, tok, inputs):
-    """Generate work freely, then greedily decode one legal token under a hard mask."""
+def single_bos(tok, prompt):
+    # All three downstream scorers tokenize with add_special_tokens=True.
+    expected = tok.encode(prompt, add_special_tokens=False)
+    if tok.encode(prompt, add_special_tokens=True) == expected:
+        return prompt
+    require(tok.bos_token and prompt.startswith(tok.bos_token), "Unexpected chat specials")
+    stripped = prompt[len(tok.bos_token):]
+    require(tok.encode(stripped, add_special_tokens=True) == expected, "Chat token mismatch")
+    return stripped
+
+
+def final_prompt(prompt, raw):
+    for stop in STOP:
+        raw = raw.split(stop, 1)[0]
+    return prompt + raw.rstrip() + FINAL
+
+
+def legal_tokens(tok):
+    encode = lambda s: tok.encode(s, add_special_tokens=False)
+    base = encode(FINAL)
+    legal = []
+    for label in LABELS:
+        ids = encode(FINAL + " " + label)
+        require(ids[:-1] == base and ids[-1:] == encode(" " + label)
+                and tok.decode(ids[-1:]) == " " + label, "Noncanonical label encoding")
+        legal.append(ids[-1])
+    require(len(set(legal)) == 4, "Ambiguous label encoding")
+    return legal
+
+
+def constrained(model, tok, inputs, work=None):
     import torch
-    ids = [tok.encode(s, add_special_tokens=False) for s in LABELS]
-    require(all(len(v) == 1 and tok.decode(v).strip() == s for v, s in zip(ids, LABELS))
-            and len(set(v[0] for v in ids)) == 4, "Tokenizer cannot express the four legal tokens")
-    legal = [v[0] for v in ids]
+    legal = legal_tokens(tok)
     with torch.inference_mode():
-        enc = tok(inputs, return_tensors="pt", padding=True, truncation=False).to(model.device)
-        output = model.generate(**enc, do_sample=False, num_beams=1, max_new_tokens=LIMIT,
-                                eos_token_id=tok.eos_token_id, pad_token_id=tok.pad_token_id)
-        generated = output[:, enc["input_ids"].shape[1]:]
-        work = tok.batch_decode(generated, skip_special_tokens=True)
-        final = []
-        for prompt, raw in zip(inputs, work):
-            prefix = raw
-            for stop in STOP:
-                prefix = prefix.split(stop, 1)[0]
-            final.append(prompt + prefix.rstrip() + FINAL)
+        if work is None:
+            enc = tok(inputs, return_tensors="pt", padding=True, truncation=False).to(model.device)
+            output = model.generate(**enc, do_sample=False, num_beams=1, max_new_tokens=LIMIT,
+                                    eos_token_id=tok.eos_token_id, pad_token_id=tok.pad_token_id)
+            work = tok.batch_decode(output[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+        final = [final_prompt(q, w) for q, w in zip(inputs, work)]
         enc = tok(final, return_tensors="pt", padding=True, truncation=False).to(model.device)
         logits = model(**enc, use_cache=False).logits[:, -1, :].float()
         scores = logits[:, legal].tolist()
-        return [dict(scores=s, work=w, final_prompt=q, legal_ids=legal,
-                     unconstrained_token=t, unconstrained_outside_mask=t not in legal)
-                for w, q, s, t in zip(work, final, scores, logits.argmax(-1).tolist())]
+        mass = logits.softmax(-1)[:, legal].sum(-1).tolist()
+        return [dict(scores=s, work=w, final_prompt=q, legal_ids=legal, legal_mass=m,
+                     unconstrained_token=t, unconstrained_text=tok.decode([t]),
+                     unconstrained_outside_mask=t not in legal)
+                for w, q, s, t, m in zip(work, final, scores, logits.argmax(-1).tolist(), mass)]
 
 
-def infer(model, tok, f, key, spec, batch, mode):
+def infer(model, tok, f, key, spec, batch, mode, prior=None):
     import torch
     from server import text_scores
     torch.cuda.synchronize()
     start = time.perf_counter()
     inputs = prompts(f, tok, key, spec, batch, mode)
     if mode == "choice":
-        outputs = constrained(model, tok, inputs)
+        outputs = constrained(model, tok, inputs, [x["work"] for x in prior] if prior else None)
     elif mode == "text":
         outputs = [dict(scores=text_scores(model, tok, q, x["choices"])) for q, x in zip(inputs, batch)]
     else:
@@ -185,13 +241,16 @@ def infer(model, tok, f, key, spec, batch, mode):
     rows = []
     for x, q, out in zip(batch, inputs, outputs):
         pred = max(range(4), key=out["scores"].__getitem__)
+        if prior:
+            out["rescore_seconds"] = elapsed / len(batch)
+            out["legacy_seconds"] = prior[len(rows)]["seconds"]
         rows.append(dict(out, prompt=q, doc_id=x["doc_id"], choices=x["choices"],
                          gold_label=x["correct_label"], prediction_label=LABELS[pred],
                          correct=int(pred == x["correct_index"]), seconds=elapsed / len(batch)))
     return rows
 
 
-def validate(rows, items, mode):
+def validate(rows, items, mode, legacy=False):
     require(len(rows) == len(items), "Partial batch")
     for row, x in zip(rows, items):
         s = row["scores"]
@@ -202,22 +261,26 @@ def validate(rows, items, mode):
                 and row["prediction_label"] == LABELS[pred] and row["correct"] == int(pred == x["correct_index"])
                 and row["prompt"] and math.isfinite(row["seconds"]) and row["seconds"] >= 0, "Stale predictions")
         if mode == "choice":
-            require(len(set(row["legal_ids"])) == 4 and row["final_prompt"].endswith(FINAL)
+            expected = final_prompt(row["prompt"], row["work"]) + (" " if legacy else "")
+            if not legacy:
+                require(0 <= row["legal_mass"] <= 1.00001 and isinstance(row["unconstrained_text"], str),
+                        "Missing token diagnostics")
+            require(len(row["legal_ids"]) == len(set(row["legal_ids"])) == 4 and row["final_prompt"] == expected
                     and row["final_prompt"].startswith(row["prompt"]) and isinstance(row["work"], str)
                     and row["unconstrained_outside_mask"] == (row["unconstrained_token"] not in row["legal_ids"]),
                     "Incomplete generation evidence")
 
 
-def job(key, spec, mode, method, worker=None, partial=False):
+def job(key, spec, mode, method, worker=None, partial=False, legacy=False):
     """One atomic file per batch. Resume skips already checked chunks, including after a gap."""
-    folder = ROOT / spec["stage"] / key / method / mode
+    folder = (LEGACY if legacy else ROOT) / spec["stage"] / key / method / mode
     identity = dict(model=key, method=method, mode=mode, design=p.json_sha256(spec))
     result = []
     for i in range(0, len(spec["items"]), BATCH):
         path = folder / f"{i:04d}.json"
         batch = spec["items"][i:i+BATCH]
         if not path.exists():
-            if worker is None:
+            if legacy or worker is None:
                 if partial:
                     return None
                 raise FileNotFoundError(path)
@@ -229,7 +292,7 @@ def job(key, spec, mode, method, worker=None, partial=False):
         data = read(path)
         require(data["identity"] == identity and data["sha256"] == p.json_sha256(data["rows"]),
                 f"Corrupt or stale batch {path}")
-        validate(data["rows"], batch, mode)
+        validate(data["rows"], batch, mode, legacy)
         result.extend(data["rows"])
     return result
 
@@ -238,7 +301,12 @@ def metrics(rows):
     def accuracy(group):
         return 100 * sum(x["correct"] for x in group) / len(group)
     pos = [accuracy([x for x in rows if x["gold_label"] == s]) for s in LABELS]
-    return dict(accuracy=accuracy(rows), positions=pos, gap=max(pos)-min(pos),
+    diagnostic = {}
+    if "legal_mass" in rows[0]:
+        diagnostic = dict(mean_legal_mass=sum(x["legal_mass"] for x in rows)/len(rows),
+                          top_unmasked=dict(Counter(repr(x["unconstrained_text"]) for x in rows).most_common(6)),
+                          timing_scope="final pass only" if "rescore_seconds" in rows[0] else "end to end")
+    return dict(**diagnostic, accuracy=accuracy(rows), positions=pos, gap=max(pos)-min(pos),
                 predictions=dict(Counter(x["prediction_label"] for x in rows)),
                 invalid_rate=sum(x["prediction_label"] not in tuple(LABELS) for x in rows)/len(rows),
                 outside_mask_rate=(sum(x["unconstrained_outside_mask"] for x in rows)/len(rows)
@@ -265,16 +333,17 @@ def pin(path, data):
         _write_atomic(path, data)
 
 
-def gate(spec, freeze=False):
+def gate(spec, freeze=False, legacy=False):
     stats, evidence = {}, {}
     for key in p.MODEL_SPECS:
         stats[key], evidence[key] = {}, {}
         for mode in MODES:
-            rows = job(key, spec, mode, "fp16")
+            rows = job(key, spec, mode, "fp16", legacy=legacy)
             stats[key][mode] = metrics(rows)
             evidence[key][mode] = p.json_sha256(rows)
     result = dict(decision(stats), dev_sha=p.json_sha256(spec), evidence=evidence)
-    path = ROOT / "decision.json"
+    path = (LEGACY if legacy else ROOT) / "decision.json"
+    require(not (legacy and freeze), "Old evidence is read-only")
     if freeze:
         pin(path, result)
     require(path.exists() and read(path) == result, "Run freeze on complete FP16 development data first")
@@ -303,7 +372,33 @@ def isolated_states(r, key, seed):
         yield
 
 
-def run_model(key, spec, quant):
+def prior_design(dev):
+    old = read(LEGACY/"dev.json")
+    code = dict(dev["protocol"]["code"], **{"phase2.py": OLD_HASH})
+    meta = dict(dev["protocol"], version=1, code=code, final=FINAL+" ",
+                decoding="greedy, then mask to single A/B/C/D tokens")
+    require(old == dict(dev, protocol=meta), "Legacy dev inputs or source files differ")
+    gate(old, legacy=True)
+    return old
+
+
+def audit_prior(key, old, tok, f):
+    rows = {}
+    for mode in MODES:
+        data = rows[mode] = job(key, old, mode, "fp16", legacy=True)
+        expected = prompts(f, tok, key, old, old["items"], mode, legacy=True)
+        require(expected == [x["prompt"] for x in data], f"Old {mode} prompt mismatch")
+    tokens = [tok.encode(s, add_special_tokens=False) for s in LABELS]
+    require(all(len(t)==1 for t in tokens) and all(
+        row["legal_ids"] == [t[0] for t in tokens] for row in rows["choice"]), "Old token IDs differ")
+    freq = Counter(x["unconstrained_token"] for x in rows["choice"])
+    print(key, "old top tokens (ID, decoded, count)",
+          [(t, repr(tok.decode([t])), n) for t,n in freq.most_common(10)],
+          "new legal", legal_tokens(tok), flush=True)
+    return rows
+
+
+def run_model(key, spec, quant, legacy_dev=None):
     import preflight
     from server import r, f, verify_protocol
     from experiments.revision_full.lifecycle import sha256
@@ -346,8 +441,20 @@ def run_model(key, spec, quant):
         direct, name = r.configure_direct_eval(key, variant, seed)
         model, tok = direct.load_model(key, name)
         require(tok.padding_side == "left", "Decoder inputs must be left padded")
+        prior = audit_prior(key, legacy_dev, tok, f) if legacy_dev else None
+        if prior and p.MODEL_SPECS[key]["prompt_style"] == "chat":
+            prior = None  # corrected chat BOS changes the generation prefix
+        def worker(batch, mode):
+            saved = [prior[mode][x["doc_id"]] for x in batch] if prior else None
+            if saved:
+                require(prompts(f, tok, key, spec, batch, mode) == [x["prompt"] for x in saved],
+                        "Unsafe reuse across prompt changes")
+                if mode != "choice":
+                    return saved
+                return infer(model, tok, f, key, spec, batch, mode, saved)
+            return infer(model, tok, f, key, spec, batch, mode)
         for mode in todo:
-            job(key, spec, mode, method, lambda batch, m: infer(model, tok, f, key, spec, batch, m))
+            job(key, spec, mode, method, worker)
 
     require(quant is False or stage == "full", "Quantized runs are restricted to the full stage")
     with model_lock(key):
@@ -389,7 +496,7 @@ def run_model(key, spec, quant):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("stage", choices=["dev", "freeze", "content", "full"])
+    cli.add_argument("stage", choices=["dev", "freeze", "content", "full", "audit"])
     cli.add_argument("--models", nargs="+", choices=list(p.MODEL_SPECS), default=list(p.MODEL_SPECS))
     cli.add_argument("--execute", action="store_true")
     cli.add_argument("--quant", action="store_true", help="full only, add all three W4 and SG seeds")
@@ -397,7 +504,9 @@ def main():
     if args.quant and args.stage != "full":
         cli.error("--quant only allowed on gated full runs")
     require(Path.cwd().resolve() == p.ROOT, "Run from the v4 repository root")
-    if not args.execute:
+    if args.stage == "audit" and args.execute:
+        cli.error("audit never executes inference")
+    if not args.execute and args.stage != "audit":
         print("Preview only", vars(args), "gate", GATE)
         return
     from server import verify_protocol, r, f
@@ -407,7 +516,21 @@ def main():
     snapshot = read(p.OUT / "dataset_snapshot_manifest.json")
     for row in snapshot["core"]["openai/gsm8k/main/train"]["cache_files"]:
         verify_file(Path(row["path"]), row)
-    train = r._train_rows()
+    for row in snapshot["core"]["openai/gsm8k/main/test"]["cache_files"]:
+        verify_file(Path(row["path"]), row)
+    train, test = r.get_dataset()
+    check_split(manifest, train, test, lock, f)
+    if args.stage == "audit":
+        from transformers import AutoTokenizer
+        dev = design("dev", lock, manifest, train, f)
+        old = prior_design(dev)
+        for key in p.MODEL_SPECS:
+            tok = AutoTokenizer.from_pretrained(str(p.MODEL_SPECS[key]["path"]), local_files_only=True)
+            audit_prior(key, old, tok, f)
+            q = prompts(f, tok, key, dev, dev["items"][:1], "choice")[0]
+            print(key, "first input tokens", tok.encode(q, add_special_tokens=True)[:4])
+        print("PASS: verified v1 prompts, decision, split isolation and v2 label boundaries. No inference.")
+        return
     if args.stage in ("freeze", "full"):
         dev = design("dev", lock, manifest, train, f)
         require(read(ROOT/"dev.json") == dev, "Dev plan changed")
@@ -418,12 +541,13 @@ def main():
             return
         require(result["passed"], "Dev gate failed. Preserve negative findings and stop.")
     spec = design(args.stage, lock, manifest, train, f)
+    old = prior_design(spec) if args.stage=="dev" and (LEGACY/"dev.json").exists() else None
     pin(ROOT/(args.stage+".json"), spec)
     if args.quant:
         for key in p.MODEL_SPECS:
             job(key, spec, "choice", "fp16")
     for key in args.models:
-        run_model(key, spec, args.quant)
+        run_model(key, spec, args.quant, old)
 
 
 if __name__ == "__main__":

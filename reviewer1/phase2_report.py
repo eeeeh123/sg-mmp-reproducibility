@@ -68,8 +68,10 @@ def summarize(stage, out):
     for key in p.MODEL_SPECS:
         def load(mode, method="fp16"):
             rows = ph.job(key, spec, mode, method)
+            summary = dict(mean_legal_mass=None, top_unmasked=None, timing_scope="end to end")
+            summary.update(ph.metrics(rows))
             stats.append(dict(model=key, method=method, mode="content" if kind=="content" else mode,
-                              **ph.metrics(rows)))
+                              **summary))
             return rows
 
         def add(before, after, ref, name, variant="fp16", seed=""):

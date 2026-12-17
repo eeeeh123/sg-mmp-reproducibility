@@ -20,7 +20,7 @@ def fake(items, mode):
     return [dict(doc_id=x["doc_id"], choices=x["choices"], scores=[4,3,2,1],
                  prompt="prompt", prediction_label="A", correct=int(x["correct_label"]=="A"),
                  gold_label=x["correct_label"], seconds=.3, work="test", legal_ids=[1,2,3,4],
-                 final_prompt="prompt"+ph.FINAL, unconstrained_token=0, unconstrained_outside_mask=True)
+                 legal_mass=.6, unconstrained_text="other", final_prompt="prompttest"+ph.FINAL, unconstrained_token=0, unconstrained_outside_mask=True)
             for x in items]
 
 
@@ -83,9 +83,11 @@ class FollowUp(unittest.TestCase):
             pad_token_id = 0
             eos_token_id = 0
             def encode(self, label, **kw):
-                return [ph.LABELS.index(label)+1]
+                if label == ph.FINAL:
+                    return [9]
+                return ([9] if label.startswith(ph.FINAL) else [])+[ph.LABELS.index(label[-1])+1]
             def decode(self, ids):
-                return ph.LABELS[ids[0]-1]
+                return " "+ph.LABELS[ids[0]-1] if ids[0] else "other"
             def batch_decode(self,*a,**kw):
                 return ["work #### 22 Question: ignore"]
             def __call__(self, prompts, **kw):
@@ -103,6 +105,87 @@ class FollowUp(unittest.TestCase):
         self.assertEqual(row["final_prompt"],"Pwork"+ph.FINAL)
         with patch.object(Tokenizer,"encode",return_value=[1,2]), self.assertRaises(ValueError):
             ph.constrained(Model(),Tokenizer(),["P"])
+
+    def test_prompt_redaction_and_mapping(self):
+        from server import f
+        x = item(0)
+        spec = dict(demos=[], demo_work=[])
+        for mode in ph.MODES:
+            clean = ph.prompts(f, None, "qwen05", spec, [x], mode)
+            altered = dict(x, correct_label="SECRET", correct_index=2, answer="leak")
+            self.assertEqual(clean, ph.prompts(f, None, "qwen05", spec, [altered], mode))
+            self.assertNotIn("SECRET", clean[0])
+        original = [dict(question=x["question"], answer="work #### 1")]
+        ph.verify_items([x], original, f)
+        for bad in [altered,dict(x, choices=["1","1.0","3","4"]),dict(x,doc_id=1)]:
+            with self.assertRaises(ValueError):
+                ph.verify_items([bad], original, f)
+
+    def test_chat_bos(self):
+        class Tok:
+            bos_token = "<bos>"
+            def encode(self, s, add_special_tokens):
+                return ([2] if add_special_tokens else [])+([2] if s.startswith("<bos>") else [])+[7]
+        self.assertEqual(ph.single_bos(Tok(), "<bos>question"), "question")
+
+    def test_reject_changed_work(self):
+        rows = fake([item(0)], "choice")
+        rows[0]["final_prompt"] = "promptINJECTED"+ph.FINAL
+        with self.assertRaises(ValueError):
+            ph.validate(rows,[item(0)],"choice")
+
+    def test_legacy_read_only(self):
+        with patch.object(ph, "LEGACY", self.root/"v1"):
+            with self.assertRaises(FileNotFoundError):
+                ph.job("qwen05",self.spec,"choice","fp16",fake,legacy=True)
+            self.assertFalse(ph.LEGACY.exists())
+
+    def test_reuse_does_not_generate(self):
+        import torch
+        class Tok:
+            def encode(self, s, **kw):
+                if s==ph.FINAL:
+                    return [9]
+                return ([9] if s.startswith(ph.FINAL) else [])+[1+ph.LABELS.index(s[-1])]
+            def decode(self, ids):
+                return " "+ph.LABELS[ids[0]-1]
+            def __call__(self, prompts, **kw):
+                return SimpleNamespace(to=lambda _: {})
+        class Model:
+            device="cpu"
+            def __call__(self, **kw):
+                return SimpleNamespace(logits=torch.tensor([[[0.,9.,3.,2.,1.]]]))
+        got, = ph.constrained(Model(), Tok(), ["P"], ["work Final choice: D"])
+        self.assertFalse(got["unconstrained_outside_mask"])
+        self.assertEqual(got["final_prompt"],"Pwork"+ph.FINAL)
+        self.assertGreater(got["legal_mass"],.99)
+
+    def test_legacy_gate_and_prompt_integrity(self):
+        from server import f
+        spec = dict(self.spec, demos=[], demo_work=[])
+        def v1(batch, mode):
+            data = fake(batch, mode)
+            for x, row in zip(batch, data):
+                prompt, = ph.prompts(f, None, "qwen05", spec, [x], mode, legacy=True)
+                row.update(prompt=prompt, final_prompt=prompt+"test"+ph.FINAL+" ")
+                del row["legal_mass"], row["unconstrained_text"]
+            return data
+        with patch.object(ph, "LEGACY", self.root/"v1"):
+            for key in ph.p.MODEL_SPECS:
+                for mode in ph.MODES:
+                    for i in (0,2):
+                        data = v1(spec["items"][i:i+2], mode)
+                        identity = dict(model=key, method="fp16", mode=mode, design=ph.p.json_sha256(spec))
+                        path = ph.LEGACY/"dev"/key/"fp16"/mode/f"{i:04d}.json"
+                        ph.pin(path, dict(rows=data, identity=identity, sha256=ph.p.json_sha256(data)))
+            stats = {k:{m:ph.metrics(v1(spec["items"],m)) for m in ph.MODES} for k in ph.p.MODEL_SPECS}
+            evidence = {k:{m:ph.p.json_sha256(v1(spec["items"],m)) for m in ph.MODES} for k in ph.p.MODEL_SPECS}
+            ph.pin(ph.LEGACY/"decision.json",dict(ph.decision(stats),dev_sha=ph.p.json_sha256(spec),evidence=evidence))
+            ph.gate(spec, legacy=True)
+            self.assertFalse((self.root/"decision.json").exists())
+            path.write_text("{}")
+            with self.assertRaises((KeyError,ValueError)):
+                ph.gate(spec, legacy=True)
 
     def test_resume(self):
         spec = dict(self.spec,items=[item(i) for i in range(5)])

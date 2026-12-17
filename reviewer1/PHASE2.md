@@ -2,6 +2,20 @@
 
 第一阶段已结束。保留原始 v4、reviewer1_runs 和人工审核目录。以下仅在服务器 v4 仓库根目录运行。phase2.py 和 timing.py 缺省只预览，phase2_report.py 仅读取输入并向新目录写表。没有自动串接的 GPU 阶段。原流程、主评分、第一阶段筛选和统计种子不变。此阶段不读取人工标注或 AI 标签。
 
+## 修订后的选择协议 v2
+
+已有 a2352f8 开发集的服务器，先在仓库根目录执行以下只读核验。没有旧版实验的新安装可直接从第 1 节开始。
+
+```bash
+python -B reviewer1/phase2.py audit
+```
+
+核对训练与测试快照、逐题题面及选项、正确值和位置、示例、开发集隔离、v1 协议与冻结证据、三种提示全文及旧版最终提示重建。按模型打印旧版未约束首选 token 的 ID、解码文本与频数。题面去重忽略大小写并合并空白，不能排除语义近似题或预训练重叠。构造干扰项按正确数值距离取样，候选分布可能提供线索。
+
+v1 最终提示末尾有独立空格，掩码只允许裸字母。v2 以冒号结束提示，按完整上下文验证带前导空格的单 token 标签。示例的可见文本不变。聊天模板已含 BOS 时避免再次添加。outside_mask_rate 是全词表首选 token 不在四个合法 ID 中的比例。另存首选 token 文本与四项概率和，条件表中 mean_legal_mass 是后者的均值。强制选择的无效率必然为零。
+
+保留旧目录与 decision.json。存在旧 dev.json 时需旧冻结证据完整，dev 自动复用三个 raw 模型的基线和解题文本，只重算最后一步，timing_scope 为 final pass only，不可作端到端耗时。Gemma 因 BOS 修正重做开发集三种模式。正式测试只增加 choice，原始标签、文本及 content 对照沿用 v4 编码，包括历史 Gemma 的 BOS 设置，跨流程差值无法单独归因于约束。仅 v2 的新门槛结果可授权 full。报告使用新目录，保留旧报告。
+
 ## 1　先做 FP16 开发集
 
 ```bash
@@ -25,13 +39,13 @@ tail -f logs/phase2_dev.log
 
 - 种子 2026121701，从 GSM8K train 排除前五示例、两轮六组筛选题和与这些集合或 test 题面重复的行，余下题面去重后抽 128 道。匹配题面时忽略大小写和空白差异。候选来自排除示例与开发题的训练答案，按 v4 最近值规则构造，正确位置各 32 题。四个模型在相同 128 题上分别运行标签似然、完整数值每 token 平均对数似然、约束生成。合计 1,536 次题目与流程组合。开发集标签和文本基线不能拿测试集结果代替。
 - 约束生成沿用五个训练示例、题面和候选，补示例解题过程与选择指令。先贪心生成最多 256 个 token，去掉首个停止标记及其后内容，附加 Final choice 提示，然后在四个单 token 标签上作受限贪心解码。任何标签不能单 token 编码即报错。记录实际提示、生成原文、二次提示、四个分数和未约束最高分 token。最终无效率由硬约束决定，另报掩码前最高分不在允许集合的比例，二者含义不同。不能用这项比较单独识别推理机制。
-- MCQ 批量 2。计时包括组装提示、分词、推理与 GPU 同步，不含模型加载和写盘，首批含预热开销，批次时间均摊。标签和文本均使用第一阶段评分函数。每批原子写入 JSON，含协议摘要和结果校验值。跨模型可用 --models 指定不重叠的模型组，不能对同一模型并行。所有输出在 reviewer1_phase2，不能改写旧计划或混用不同版本结果。
+- MCQ 批量 2。计时包括组装提示、分词、推理与 GPU 同步，不含模型加载和写盘，首批含预热开销，批次时间均摊。标签和文本均使用第一阶段评分函数。每批原子写入 JSON，含协议摘要和结果校验值。跨模型可用 --models 指定不重叠的模型组，不能对同一模型并行。所有新输出在 reviewer1_phase2/v2，不能改写旧计划或混用不同版本结果。
 
 四模型开发集完成后，人工执行以下命令记录决策。首次执行会锁定开发集证据及决策，后续重新核验。
 
 ```bash
 python -B reviewer1/phase2.py freeze --execute
-python -B reviewer1/phase2_report.py dev reports/phase2_dev
+python -B reviewer1/phase2_report.py dev reports/phase2_v2_dev
 ```
 
 **预先指定的工程筛选条件。** 每模型分别减去该模型两个基线中的较高准确率。四模型等权平均差至少 +3 个百分点，至少三模型严格改善，正确位置分组准确率极差的四模型均值不高于标签基线，且约束输出无非法标签。采用这些条件以避免仅微小波动或单模型改善触发扩展，不能解读为显著性检验或 MCQ 已经达到高水平。不得在观察结果后修改条件重试。decision.json 中 passed 为 false 时记录负面结果，跳过第 3 节。第 2 和第 4 节独立。
@@ -49,7 +63,7 @@ python -B reviewer1/phase2_report.py content reports/phase2_content
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python -B -u reviewer1/phase2.py full --execute
-python -B reviewer1/phase2_report.py full reports/phase2_fp16
+python -B reviewer1/phase2_report.py full reports/phase2_v2_fp16
 ```
 
 先检查完整 FP16 四模型结果。若决定加入量化对照，以下命令在验证全部 FP16 后只补 W4 与 SG，种子 41、97、193。仅执行新评分流程。原始 v4 权重状态若仍有效则只读借用。第一阶段无保留张量时需用原校准与原选层重建临时状态，不重算筛选或既有预测。保留单构建器、24 GiB 下限与有限等待。
@@ -59,7 +73,7 @@ CUDA_VISIBLE_DEVICES=0 python -B -u reviewer1/phase2.py full --quant --execute
 python -B reviewer1/phase2_report.py quant reports/phase2_quant
 ```
 
-临时状态在 reviewer1_phase2/scratch。失败时保留，只有两个方法完整批次、状态元数据及摘要复核后才写 verified.json 并释放第二阶段私有张量。原状态、样本和 receipts 均不删除。若出现哈希不一致，停止并检查备份。不要删除锁、结果、协议或凭据以绕过检查。归档请排除 *.pt 和 *.tmp，保留全部 JSON、代码版本和日志。
+临时状态在 reviewer1_phase2/v2/scratch。失败时保留，只有两个方法完整批次、状态元数据及摘要复核后才写 verified.json 并释放第二阶段私有张量。原状态、样本和 receipts 均不删除。若出现哈希不一致，停止并检查备份。不要删除锁、结果、协议或凭据以绕过检查。归档请排除 *.pt 和 *.tmp，保留全部 JSON、代码版本和日志。
 
 ## 4　GGUF 独立计时
 
